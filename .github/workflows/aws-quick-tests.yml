@@ -36,7 +36,7 @@ jobs:
         with:
           bun-version: 1.2.23
       - name: Pool policy
-        run: node --test sidecars/aws-quick/pool-policy.test.mjs
+        run: node --test sidecars/aws-quick/pool-policy.test.mjs sidecars/aws-quick/signin-expired.test.mjs
       - name: Bridge
         working-directory: third_party/magpie-aws-quick-bridge
         # unit/e2e need the upstream package's index.mjs, which is not vendored
