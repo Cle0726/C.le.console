@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -58,7 +59,7 @@ func (e *workbuddyExecutor) ForAPIKey() coreauth.ProviderExecutor {
 // credential updates, config reloads).
 func (e *workbuddyExecutor) SurvivesExecutorRebind() bool { return e != nil }
 
-func (e *workbuddyExecutor) prepare(ctx context.Context, auth *coreauth.Auth) (context.Context, *coreauth.Auth) {
+func (e *workbuddyExecutor) prepare(ctx context.Context, auth *coreauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (context.Context, *coreauth.Auth) {
 	copy := auth.Clone()
 	if copy.ProxyURL == "" {
 		copy.ProxyURL = e.proxy
@@ -68,20 +69,60 @@ func (e *workbuddyExecutor) prepare(ctx context.Context, auth *coreauth.Auth) (c
 		base = http.DefaultTransport
 	}
 	copy.ProxyURL = ""
-	return context.WithValue(ctx, "cliproxy.roundtripper", &workbuddyRoundTripper{base: base}), copy
+	return context.WithValue(ctx, "cliproxy.roundtripper", &workbuddyRoundTripper{base: base, conversationID: workbuddyConversationID(auth, req, opts)}), copy
 }
 
 func (e *workbuddyExecutor) Execute(ctx context.Context, auth *coreauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
-	ctx, auth = e.prepare(ctx, auth)
+	ctx, auth = e.prepare(ctx, auth, req, opts)
 	return e.OpenAICompatExecutor.Execute(ctx, auth, req, opts)
 }
 
 func (e *workbuddyExecutor) ExecuteStream(ctx context.Context, auth *coreauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
-	ctx, auth = e.prepare(ctx, auth)
+	ctx, auth = e.prepare(ctx, auth, req, opts)
 	return e.OpenAICompatExecutor.ExecuteStream(ctx, auth, req, opts)
 }
 
-type workbuddyRoundTripper struct{ base http.RoundTripper }
+// Only explicit client session identifiers are eligible: do not derive an ID
+// from prompts or generate a shared fallback for otherwise unrelated sessions.
+func workbuddyConversationID(auth *coreauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("CLE_WORKBUDDY_CACHE_AFFINITY")), "false") || strings.TrimSpace(os.Getenv("CLE_WORKBUDDY_CACHE_AFFINITY")) == "0" || auth == nil || strings.TrimSpace(auth.ID) == "" || strings.TrimSpace(req.Model) == "" {
+		return ""
+	}
+	session := ""
+	for _, name := range []string{"session_id", "x-session-id", "session-id"} {
+		if session = strings.TrimSpace(opts.Headers.Get(name)); session != "" {
+			break
+		}
+	}
+	if session == "" {
+		for _, payload := range [][]byte{opts.OriginalRequest, req.Payload} {
+			var body map[string]json.RawMessage
+			if json.Unmarshal(payload, &body) != nil {
+				continue
+			}
+			for _, name := range []string{"prompt_cache_key", "session_id"} {
+				var value string
+				if json.Unmarshal(body[name], &value) == nil && strings.TrimSpace(value) != "" {
+					session = strings.TrimSpace(value)
+					break
+				}
+			}
+			if session != "" {
+				break
+			}
+		}
+	}
+	if session == "" {
+		return ""
+	}
+	identity, _ := json.Marshal([]string{"cle-workbuddy-affinity-v1", auth.ID, req.Model, session})
+	return uuid.NewSHA1(uuid.NameSpaceOID, identity).String()
+}
+
+type workbuddyRoundTripper struct {
+	base           http.RoundTripper
+	conversationID string
+}
 type workbuddyCredential struct {
 	Headers map[string]string `json:"headers"`
 	BaseURL string            `json:"baseUrl"`
@@ -146,6 +187,9 @@ attempts:
 		}
 		request.Header.Set("Content-Type", "application/json")
 		request.Header.Set("X-Request-ID", uuid.NewString())
+		if t.conversationID != "" {
+			request.Header.Set("X-Conversation-ID", t.conversationID)
+		}
 		request.Body = io.NopCloser(bytes.NewReader(body))
 		request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 		request.ContentLength = int64(len(body))

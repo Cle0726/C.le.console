@@ -53,7 +53,7 @@ data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"
 
 data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}
 
-data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}
+data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":2,"cache_write_tokens":1}}}
 
 data: [DONE]
 
@@ -76,6 +76,10 @@ func TestWorkbuddyAggregatePreservesMetadataReasoningToolsAndUsage(t *testing.T)
 	call := message["tool_calls"].([]any)[0].(map[string]any)
 	if call["function"].(map[string]any)["arguments"] != `{"x":1}` {
 		t.Fatalf("tools lost: %s", raw)
+	}
+	details := body["usage"].(map[string]any)["prompt_tokens_details"].(map[string]any)
+	if details["cached_tokens"] != float64(2) || details["cache_write_tokens"] != float64(1) {
+		t.Fatal("cached usage details lost")
 	}
 	if body["usage"].(map[string]any)["total_tokens"] != float64(5) {
 		t.Fatalf("usage lost: %s", raw)
@@ -384,5 +388,107 @@ func TestWorkbuddyIntlGetsConversationHeadersCnUnchanged(t *testing.T) {
 	setWorkbuddyRegionHeaders(cn, "copilot.tencent.com")
 	if len(cn) != 1 {
 		t.Fatalf("cn headers changed: %v", cn)
+	}
+}
+
+func TestWorkbuddyConversationAffinity(t *testing.T) {
+	t.Setenv("CLE_WORKBUDDY_CACHE_AFFINITY", "")
+	req := executor.Request{Model: "hy4flash-free", Payload: []byte(`{"model":"hy4flash-free"}`)}
+	opts := executor.Options{Headers: http.Header{"Session_id": []string{"session-one"}}}
+	auth := &coreauth.Auth{ID: "account-one"}
+	first := workbuddyConversationID(auth, req, opts)
+	if first == "" || first != workbuddyConversationID(auth, req, opts) {
+		t.Fatal("session affinity is not stable")
+	}
+	otherSession := executor.Options{Headers: http.Header{"Session_id": []string{"session-two"}}}
+	if first == workbuddyConversationID(auth, req, otherSession) {
+		t.Fatal("sessions not isolated")
+	}
+	if first == workbuddyConversationID(&coreauth.Auth{ID: "account-two"}, req, opts) {
+		t.Fatal("accounts not isolated")
+	}
+	otherModel := req
+	otherModel.Model = "other-model"
+	if first == workbuddyConversationID(auth, otherModel, opts) {
+		t.Fatal("models not isolated")
+	}
+	if workbuddyConversationID(auth, req, executor.Options{}) != "" || workbuddyConversationID(&coreauth.Auth{}, req, opts) != "" {
+		t.Fatal("missing identity must fall back")
+	}
+	for _, field := range []string{"session_id", "prompt_cache_key"} {
+		payload, _ := json.Marshal(map[string]string{field: "session-one"})
+		if first != workbuddyConversationID(auth, req, executor.Options{OriginalRequest: payload}) {
+			t.Fatal("payload session not used")
+		}
+	}
+	t.Setenv("CLE_WORKBUDDY_CACHE_AFFINITY", "0")
+	if workbuddyConversationID(auth, req, opts) != "" {
+		t.Fatal("switch did not disable affinity")
+	}
+}
+
+func TestWorkbuddyAffinityAndUsageThroughExecutor(t *testing.T) {
+	t.Setenv("CLE_WORKBUDDY_CACHE_AFFINITY", "")
+	bridge := workbuddyTestBridge(t)
+	defer bridge.Close()
+	previous := http.DefaultTransport
+	defer func() { http.DefaultTransport = previous }()
+	var conversations, traces []string
+	http.DefaultTransport = workbuddyTestTransport(func(r *http.Request) (*http.Response, error) {
+		conversations = append(conversations, r.Header.Get("X-Conversation-ID"))
+		traces = append(traces, r.Header.Get("X-Request-ID"))
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(workbuddyTestStream))}, nil
+	})
+	e := newWorkbuddyExecutor(&config.Config{})
+	auth := &coreauth.Auth{ID: "test", Provider: "workbuddy", Attributes: map[string]string{"base_url": "https://copilot.tencent.com/v2", "api_key": "internal-key", "header:" + workbuddyCredentialHeader: bridge.URL + "/credentials/account"}}
+	req := executor.Request{Model: "hy3", Payload: []byte(`{"model":"hy3","stream":true,"messages":[{"role":"user","content":"hello"}]}`)}
+	opts := executor.Options{SourceFormat: translator.FromString("openai"), Headers: http.Header{"Session_id": []string{"session-one"}}}
+	for i := 0; i < 2; i++ {
+		result, err := e.ExecuteStream(context.Background(), auth, req, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		for chunk := range result.Chunks {
+			if chunk.Err != nil {
+				t.Fatal(chunk.Err)
+			}
+			output.Write(chunk.Payload)
+		}
+		if !bytes.Contains(output.Bytes(), []byte(`"cached_tokens":2`)) || !bytes.Contains(output.Bytes(), []byte(`"cache_write_tokens":1`)) {
+			t.Fatalf("stream cache usage lost: %s", output.String())
+		}
+	}
+	if conversations[0] == "" || conversations[0] != conversations[1] {
+		t.Fatal("upstream affinity missing or unstable")
+	}
+	if traces[0] == "" || traces[0] == traces[1] || traces[0] == conversations[0] {
+		t.Fatal("request tracing is not independent")
+	}
+}
+
+func TestWorkbuddyMissingSessionFallsBackToExistingHeaders(t *testing.T) {
+	bridge := workbuddyTestBridge(t)
+	defer bridge.Close()
+	var conversation string
+	transport := &workbuddyRoundTripper{base: workbuddyTestTransport(func(r *http.Request) (*http.Response, error) {
+		conversation = r.Header.Get("X-Conversation-ID")
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(workbuddyTestStream))}, nil
+	})}
+	request, _ := http.NewRequest("POST", "https://copilot.tencent.com/v2/chat/completions", strings.NewReader(`{"model":"hy3","stream":true,"messages":[{"role":"user","content":"hello"}]}`))
+	request.Header.Set(workbuddyCredentialHeader, bridge.URL+"/credentials/account")
+	response, err := transport.RoundTrip(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if conversation != "" {
+		t.Fatal("domestic fallback unexpectedly shared a conversation")
+	}
+	intl := http.Header{}
+	intl.Set("X-Request-ID", "request-one")
+	setWorkbuddyRegionHeaders(intl, "www.workbuddy.ai")
+	if intl.Get("X-Conversation-ID") != "request-one" {
+		t.Fatal("international fallback changed")
 	}
 }
