@@ -61,3 +61,8 @@ export function conversationKey(headers, body) {
   if (String(said).trim()) return String(said).trim().slice(0, 256)
   return fingerprint(body)
 }
+
+// An expired sign-in is ineligible until the account file is replaced.
+export function poolReady(entry, now, excluded) {
+  return !!entry.account.peek() && !entry.account.needsSignIn() && entry.rest <= now && !excluded.has(entry.port)
+}

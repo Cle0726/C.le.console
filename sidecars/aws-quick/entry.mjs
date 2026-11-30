@@ -29,7 +29,7 @@ import { browserSignIn } from "../../third_party/magpie-aws-quick-bridge/plugin/
 import * as oauth from "../../third_party/magpie-aws-quick-bridge/plugin/oauth.mjs"
 import * as qbs from "../../third_party/magpie-aws-quick-bridge/plugin/qbs.mjs"
 import { settings } from "../../third_party/magpie-aws-quick-bridge/plugin/settings.mjs"
-import { CONVERSATION_HEADER, REST_MAX_SECS, backoffSecs, conversationKey, restFor } from "./pool-policy.mjs"
+import { CONVERSATION_HEADER, REST_MAX_SECS, backoffSecs, conversationKey, restFor, poolReady } from "./pool-policy.mjs"
 
 const emit = (value) => process.stdout.write(JSON.stringify(value) + "\n")
 
@@ -375,6 +375,7 @@ async function lazy(flags) {
           continue
         }
         if (!auth?.access || !auth.refresh || auth.refresh === "none") continue
+        if (new store.Account(home).needsSignIn()) continue
         const state = (renewal[port] ??= {})
         if (auth.expires && auth.expires - Date.now() >= RENEW_BEFORE_MS) continue
         // a failed renewal is tried again a minute later, after three in a row every five
@@ -612,7 +613,7 @@ async function multi(flags) {
   async function renewAll() {
     for (const entry of accounts.values()) {
       const auth = entry.account.peek()
-      if (!auth?.refresh || auth.refresh === "none") continue
+      if (!auth?.refresh || auth.refresh === "none" || entry.account.needsSignIn()) continue
       if (auth.expires && auth.expires - Date.now() >= RENEW_BEFORE_MS) continue
       if (entry.renewFailedAt && Date.now() - entry.renewFailedAt < 5 * 60_000) continue
       try {
@@ -643,7 +644,7 @@ async function multi(flags) {
   function candidates(conversation) {
     const now = Date.now()
     const excluded = new Set((readJSON(poolFile)?.exclude ?? pool.exclude ?? []).map(Number))
-    const ready = [...accounts.values()].filter((e) => e.account.peek() && e.rest <= now && !excluded.has(e.port))
+    const ready = [...accounts.values()].filter((e) => poolReady(e, now, excluded))
     ready.sort((a, b) => a.busy - b.busy || a.last - b.last)
     const kept = conversation && sticky.get(conversation)
     const first = kept && now - kept.at < STICKY_MS ? ready.find((e) => e.name === kept.name) : null
@@ -664,7 +665,7 @@ async function multi(flags) {
       const now = Date.now()
       return Response.json({
         accounts: [...accounts.values()]
-          .map((e) => ({ port: e.port, serving: !!e.running, signedIn: !!e.account.peek(), excluded: excluded.has(e.port), busy: e.busy, restingFor: Math.max(0, Math.round((e.rest - now) / 1000)), lastUsed: e.last ? new Date(e.last).toISOString() : "" }))
+          .map((e) => ({ port: e.port, serving: !!e.running, signedIn: !!e.account.peek(), expired: e.account.needsSignIn(), excluded: excluded.has(e.port), busy: e.busy, restingFor: Math.max(0, Math.round((e.rest - now) / 1000)), lastUsed: e.last ? new Date(e.last).toISOString() : "" }))
           .sort((a, b) => a.port - b.port),
       })
     }
@@ -696,6 +697,12 @@ async function multi(flags) {
         if (answer.ok) entry.strikes = 0
         if (conversation && answer.ok) sticky.set(conversation, { name: entry.name, at: Date.now() })
         break
+      }
+      // A refused refresh is ineligible until re-login, not a temporary rest.
+      if (entry.account.needsSignIn()) {
+        entry.rest = 0
+        if (conversation) sticky.delete(conversation)
+        continue
       }
       // the Retry-After it gave, else 10 minutes doubling while it keeps refusing
       const { secs, strikes } = restFor(answer.status, answer.headers.get("retry-after"), entry.strikes || 0)

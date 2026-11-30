@@ -103,11 +103,19 @@ export class Account {
     return this.#auth
   }
 
+  // The marker contains only the account file's metadata, never credentials.
+  // A newly saved sign-in changes the stamp and automatically clears the state.
+  needsSignIn() {
+    this.peek()
+    return !!this.#auth && !!this.#stamp && read("signin-expired.json", this.#dir)?.stamp === this.#stamp
+  }
+
   // The account with a token that is good for a while yet; null when nobody
   // is signed in. A refused renewal is thrown with signIn: "expired".
   async get() {
     const auth = this.peek()
     if (!auth) return auth
+    if (this.needsSignIn()) throw Object.assign(new Error("Amazon Quick sign-in expired; sign in again"), { signIn: "expired" })
     // an imported token whose expiry nobody knows is renewed on first use:
     // the renewal says when the new one expires, and it is renewed in time
     // from then on (left as it was, it is used until Amazon Quick refuses it)
@@ -134,8 +142,18 @@ export class Account {
   renew() {
     const auth = this.peek()
     if (!auth) return Promise.resolve(null)
+    if (this.needsSignIn()) return Promise.reject(Object.assign(new Error("Amazon Quick sign-in expired; sign in again"), { signIn: "expired" }))
+    const stamp = this.#stamp
     this.#renewing ??= (async () => {
-      const next = { ...auth, ...(await oauth.refresh(auth)) }
+      let refreshed
+      try {
+        refreshed = await oauth.refresh(auth)
+      } catch (e) {
+        this.peek()
+        if (e?.signIn === "expired" && this.#stamp === stamp) write("signin-expired.json", { stamp }, this.#dir)
+        throw e
+      }
+      const next = { ...auth, ...refreshed }
       // a renewal that names no expiry is taken to last as Amazon Quick's
       // tokens do (an hour), less a margin, so it is renewed again in time
       if (!next.expires) next.expires = Date.now() + UNKNOWN_LIFETIME_MS

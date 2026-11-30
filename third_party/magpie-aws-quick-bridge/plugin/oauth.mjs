@@ -354,7 +354,7 @@ export async function refresh(auth) {
   } catch (e) {
     // the identity provider refusing the refresh token or the registered
     // client; any other failure may pass, so the account is left alone
-    const refused = e instanceof HTTPError && (e.status === 401 || (e.status === 400 && REFUSED.test(e.body)))
+    const refused = e instanceof HTTPError && ((e.status === 401 || e.status === 403) || (e.status === 400 && REFUSED.test(e.body)))
     if (refused) throw expired(`Amazon Quick refused the sign-in; sign in again (${e.message})`)
     throw e
   }
