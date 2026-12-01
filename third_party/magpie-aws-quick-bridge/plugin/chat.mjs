@@ -6,7 +6,7 @@
 import { UPSTREAM_PROMPT_OVERRIDE, isSystemMessage, languageNote, lastUserText, promptBlocks, systemText, titleFor, uuid } from "./messages.mjs"
 import * as qbs from "./qbs.mjs"
 import { ThreadStore, digest, messageKey } from "./threads.mjs"
-import { BridgeStream, TOOL_DETAILS, TOOL_REMINDER, ToolCallError, buildToolBridgePrompt, parseClientToolCalls, parseToolChoice, requestedToolNames } from "./toolbridge.mjs"
+import { BridgeStream, TOOL_DETAILS, ToolCallError, toolReminder, buildToolBridgePrompt, parseClientToolCalls, parseToolChoice, requestedToolNames } from "./toolbridge.mjs"
 import { UpstreamError, chat, frameBytes, sessionFromAuth, userMessage } from "./upstream.mjs"
 import { isGatewayProvider } from "./wire.mjs"
 
@@ -167,7 +167,7 @@ export function prepare(body, cfg, threadId) {
       threadId,
       title: titleFor(lastUserText(messages)),
       systemPrompt: custom(bridgePrompt),
-      reminder: bridgePrompt ? TOOL_REMINDER : "",
+      reminder: bridgePrompt ? toolReminder(body.tools, body.functions) : "",
       thinkingEffort: thinkingEffort(body, cfg.thinkingEffort),
       webSearch: typeof body.web_search_enabled === "boolean" ? body.web_search_enabled : cfg.webSearch === true,
     },
