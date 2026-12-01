@@ -220,14 +220,24 @@ function parseEnvelopes(payload) {
   return []
 }
 
+// What a tool's name can look like (Bash, mcp__chrome-tools__navigate,
+// server.tool). A model that quotes the protocol in prose, often while
+// refusing it, writes {"name":"Bash",...} or the example's own TOOL_NAME;
+// mending that JSON gives names like `Bash",...}`, which the client can
+// only answer with "no such tool". Those are not calls.
+const TOOL_NAME_SHAPE = /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/
+const PLACEHOLDER_NAMES = new Set(["TOOL_NAME", "tool_name", "NAME", "name"])
+export const toolNameLooksReal = (name) => TOOL_NAME_SHAPE.test(name) && !PLACEHOLDER_NAMES.has(name)
+
 // `allowed` null takes any tool name: a call the model marked as one is
 // passed on even when the request did not list that tool (a tool the
 // client loads later), and the client's "no such tool" puts it right.
+// A name that cannot be a tool's is never passed on.
 function repliesFrom(envelopes, allowed) {
   const out = []
   for (const env of envelopes) {
     const name = typeof (env?.name ?? env?.function?.name) === "string" ? (env.name ?? env.function.name).trim() : ""
-    if (!name || (allowed && !allowed.has(name))) continue
+    if (!name || !toolNameLooksReal(name) || (allowed && !allowed.has(name))) continue
     let args = env.arguments ?? env.input ?? env.parameters ?? env.function?.arguments
     // arguments written as a JSON string are mended the same way
     if (typeof args === "string" && args.trim()) {
