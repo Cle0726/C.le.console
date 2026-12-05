@@ -441,8 +441,8 @@ func TestWorkbuddyAffinityAndUsageThroughExecutor(t *testing.T) {
 	})
 	e := newWorkbuddyExecutor(&config.Config{})
 	auth := &coreauth.Auth{ID: "test", Provider: "workbuddy", Attributes: map[string]string{"base_url": "https://copilot.tencent.com/v2", "api_key": "internal-key", "header:" + workbuddyCredentialHeader: bridge.URL + "/credentials/account"}}
-	req := executor.Request{Model: "hy3", Payload: []byte(`{"model":"hy3","stream":true,"messages":[{"role":"user","content":"hello"}]}`)}
-	opts := executor.Options{SourceFormat: translator.FromString("openai"), Headers: http.Header{"Session_id": []string{"session-one"}}}
+	req := executor.Request{Model: "hy3", Payload: []byte(`{"model":"hy3","stream":true,"messages":[{"role":"user","content":"hello"}],"prompt_cache_key":"session-one"}`)}
+	opts := executor.Options{SourceFormat: translator.FromString("openai"), OriginalRequest: req.Payload}
 	for i := 0; i < 2; i++ {
 		result, err := e.ExecuteStream(context.Background(), auth, req, opts)
 		if err != nil {

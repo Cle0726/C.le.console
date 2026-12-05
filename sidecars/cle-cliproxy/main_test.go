@@ -132,6 +132,32 @@ func TestSelectorRoundRobinUsesIndependentModelCursors(t *testing.T) {
 	}
 }
 
+func TestSelectorWorkbuddyCacheKeyKeepsWarmAccountAndFailsOver(t *testing.T) {
+	selector := coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
+		Fallback: testRoundRobinSelector([]accountSpec{
+			{ID: "account-a", AuthID: "a.json"},
+			{ID: "account-b", AuthID: "b.json"},
+		}),
+		TTL: time.Hour,
+	})
+	t.Cleanup(selector.Stop)
+	accountA := &coreauth.Auth{ID: "a.json"}
+	accountB := &coreauth.Auth{ID: "b.json"}
+	pool := []*coreauth.Auth{accountA, accountB}
+	pick := func(body string, available []*coreauth.Auth, want *coreauth.Auth) {
+		t.Helper()
+		selected, err := selector.Pick(context.Background(), "mixed", "workbuddy/hy4flash-free",
+			cliproxyexecutor.Options{OriginalRequest: []byte(body)}, available)
+		if err != nil || selected == nil || selected.ID != want.ID {
+			t.Fatalf("Pick = %v, %v; want account %s", selected, err, want.ID)
+		}
+	}
+	pick(`{"prompt_cache_key":"desk-first","messages":[{"role":"user","content":"first turn"}]}`, pool, accountA)
+	pick(`{"prompt_cache_key":"desk-first","messages":[{"role":"user","content":"second turn"}]}`, pool, accountA)
+	pick(`{"prompt_cache_key":"desk-second"}`, pool, accountB)
+	pick(`{"prompt_cache_key":"desk-first"}`, []*coreauth.Auth{accountB}, accountB)
+}
+
 func TestSelectorRoundRobinRotatesAllPositiveQuotaAccounts(t *testing.T) {
 	selector := testRoundRobinSelector([]accountSpec{
 		{ID: "low", AuthID: "low.json", ModelQuotas: map[string]int{"claude-sonnet-4-6": 7}},
