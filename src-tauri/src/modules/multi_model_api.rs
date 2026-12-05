@@ -1623,7 +1623,8 @@ fn write_launch_files(config: &MultiModelApiConfig) -> Result<MultiModelLaunch, 
         "routing": {
             "strategy": config.routing_strategy,
             "session-affinity": config.session_affinity,
-            "session-affinity-ttl": config.session_affinity_ttl
+            "session-affinity-ttl": config.session_affinity_ttl,
+            "session-affinity-rebind-on": "quota"
         },
         "gemini-api-key": gemini_keys,
         "claude-api-key": claude_keys,

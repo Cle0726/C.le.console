@@ -158,6 +158,58 @@ func TestSelectorWorkbuddyCacheKeyKeepsWarmAccountAndFailsOver(t *testing.T) {
 	pick(`{"prompt_cache_key":"desk-first"}`, []*coreauth.Auth{accountB}, accountB)
 }
 
+func TestConfiguredAffinityPreservesWarmAccountAcrossTemporaryFailure(t *testing.T) {
+	configFile := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(configFile, []byte(`{"routing":{"session-affinity":true,"session-affinity-rebind-on":"quota"}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadConfig(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback := testRoundRobinSelector([]accountSpec{
+		{ID: "account-a", AuthID: "a.json"},
+		{ID: "account-b", AuthID: "b.json"},
+	})
+	selector := configuredAuthSelector(cfg, fallback).(*coreauth.SessionAffinitySelector)
+	t.Cleanup(selector.Stop)
+	accountA := &coreauth.Auth{ID: "a.json"}
+	accountB := &coreauth.Auth{ID: "b.json"}
+	pool := []*coreauth.Auth{accountA, accountB}
+	const provider, model = "mixed", "workbuddy/hy4flash-free"
+	pick := func(available []*coreauth.Auth, want *coreauth.Auth) cliproxyexecutor.Options {
+		t.Helper()
+		opts := cliproxyexecutor.Options{
+			OriginalRequest: []byte(`{"prompt_cache_key":"desk-cache-recovery"}`),
+			Metadata:        map[string]any{},
+		}
+		selected, err := selector.Pick(context.Background(), provider, model, opts, available)
+		if err != nil || selected == nil || selected.ID != want.ID {
+			t.Fatalf("Pick = %v, %v; want account %s", selected, err, want.ID)
+		}
+		return opts
+	}
+	mark := func(account *coreauth.Auth, opts cliproxyexecutor.Options, failure *coreauth.Error) {
+		selector.OnResult(coreauth.Result{
+			AuthID: account.ID, Provider: provider, Model: model, Options: opts,
+			Success: failure == nil, Error: failure,
+		})
+	}
+	mark(accountA, pick(pool, accountA), nil)
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests} {
+		opts := pick(pool, accountA)
+		failure := &coreauth.Error{HTTPStatus: status, Message: http.StatusText(status)}
+		mark(accountA, opts, failure)
+		accountA.ModelStates = map[string]*coreauth.ModelState{model: {
+			Status: coreauth.StatusError, Unavailable: true, NextRetryAfter: time.Now().Add(time.Minute),
+			Quota: coreauth.QuotaState{Exceeded: status == http.StatusTooManyRequests},
+		}}
+		mark(accountB, pick(pool, accountB), nil)
+		accountA.ModelStates = nil
+	}
+	pick(pool, accountB)
+}
+
 func TestSelectorRoundRobinRotatesAllPositiveQuotaAccounts(t *testing.T) {
 	selector := testRoundRobinSelector([]accountSpec{
 		{ID: "low", AuthID: "low.json", ModelQuotas: map[string]int{"claude-sonnet-4-6": 7}},

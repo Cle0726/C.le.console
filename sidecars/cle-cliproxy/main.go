@@ -2231,17 +2231,19 @@ func buildCoreAuthManager(cfg *config.Config, selector coreauth.Selector, hook c
 	if dirSetter, ok := tokenStore.(interface{ SetBaseDir(string) }); ok && cfg != nil {
 		dirSetter.SetBaseDir(cfg.AuthDir)
 	}
-	if cfg != nil && cfg.Routing.SessionAffinity {
-		ttl := time.Hour
-		if parsed, err := time.ParseDuration(strings.TrimSpace(cfg.Routing.SessionAffinityTTL)); err == nil && parsed > 0 {
-			ttl = parsed
-		}
-		selector = coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
-			Fallback: selector,
-			TTL:      ttl,
-		})
+	return coreauth.NewManager(tokenStore, configuredAuthSelector(cfg, selector), hook)
+}
+
+func configuredAuthSelector(cfg *config.Config, fallback coreauth.Selector) coreauth.Selector {
+	if cfg == nil || !cfg.Routing.SessionAffinity {
+		return fallback
 	}
-	return coreauth.NewManager(tokenStore, selector, hook)
+	ttl, _ := time.ParseDuration(strings.TrimSpace(cfg.Routing.SessionAffinityTTL))
+	return coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
+		Fallback: fallback,
+		TTL:      ttl,
+		RebindOn: cfg.Routing.SessionAffinityRebindOn,
+	})
 }
 
 type sidecarRuntime struct {
