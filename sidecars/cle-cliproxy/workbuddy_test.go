@@ -141,7 +141,7 @@ func TestWorkbuddyRefreshes401AndConvertsHTTP200BusinessFailures(t *testing.T) {
 					t.Fatal("leaked internal header or incorrect upstream")
 				}
 				if attempts == 1 {
-					return workbuddyErrorResponse(r, 401, "expired"), nil
+					return workbuddyErrorResponse(r, 401, "access token expired"), nil
 				}
 				if r.Header.Get("Authorization") != "Bearer refreshed" {
 					t.Fatal("credential did not refresh")
@@ -407,6 +407,53 @@ func TestWorkbuddyBridgeFailureStatus(t *testing.T) {
 		response.Body.Close()
 		if bytes.Contains(body, []byte("private fixture detail")) || tc.want == 503 && bytes.Contains(body, []byte("授权")) {
 			t.Fatalf("incorrect failure detail %s", body)
+		}
+	}
+}
+
+func TestWorkbuddyNonAuthErrorsNeverConsumeRefresh(t *testing.T) {
+	bridge := workbuddyTestBridge(t)
+	defer bridge.Close()
+	for _, tc := range []struct {
+		name              string
+		httpStatus        int
+		contentType, body string
+		want              int
+	}{
+		{"gateway", 401, "text/html", "<html>401 Authorization Required openresty</html>", 502},
+		{"gateway without content type", 401, "", "<html>APISIX</html>", 502},
+		{"empty rejection", 401, "", "", 502},
+		{"context limit", 200, "application/json", `{"code":400,"msg":"max tokens exceeded"}`, 502},
+		{"request field", 200, "application/json", `{"code":11128,"msg":"session ID missing"}`, 403},
+		{"token rate", 200, "application/json", `{"code":6004,"msg":"token rate limited"}`, 429},
+		{"stream", 200, "text/event-stream", "data: {\"error\":{\"message\":\"max_tokens too large\"}}\n\n", 502},
+		{"quota", 401, "application/json", `{"code":14018,"msg":"额度已用完"}`, 402},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempts := 0
+			transport := &workbuddyRoundTripper{base: workbuddyTestTransport(func(r *http.Request) (*http.Response, error) {
+				attempts++
+				return &http.Response{StatusCode: tc.httpStatus, Header: http.Header{"Content-Type": []string{tc.contentType}}, Body: io.NopCloser(strings.NewReader(tc.body))}, nil
+			})}
+			req, _ := http.NewRequest("POST", "https://copilot.tencent.com/v2/chat/completions", strings.NewReader(`{"model":"workbuddy/hy3","messages":[{"role":"user","content":"hello"}]}`))
+			req.Header.Set(workbuddyCredentialHeader, bridge.URL+"/credentials/account")
+			req.Header.Set("Authorization", "Bearer internal-key")
+			resp, err := transport.RoundTrip(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if attempts != 1 || resp.StatusCode != tc.want {
+				t.Errorf("attempts=%d status=%d, want 1 and %d", attempts, resp.StatusCode, tc.want)
+			}
+		})
+	}
+}
+
+func TestWorkbuddyExplicitRejections(t *testing.T) {
+	for _, body := range []string{`{"error":"invalid_token"}`, `{"error":{"code":"token_expired"}}`, `{"code":12153}`, `{"code":401,"msg":"session expired"}`} {
+		if status, _ := workbuddyBusinessError([]byte(body)); status != http.StatusUnauthorized {
+			t.Fatalf("explicit rejection %s: %d", body, status)
 		}
 	}
 }

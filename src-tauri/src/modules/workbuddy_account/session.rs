@@ -72,6 +72,29 @@ fn can_rotate(account: &WorkbuddyAccount) -> bool {
             .is_some_and(|v| !v.trim().is_empty())
 }
 
+/// The UI immediately reads the index again. Confirm the same login through
+/// that path before acknowledging it, even if the optional quota call failed.
+pub(crate) fn confirm_console_login(
+    expected: &WorkbuddyAccount,
+) -> Result<WorkbuddyAccount, String> {
+    let current = list_accounts_checked()?
+        .into_iter()
+        .find(|item| item.id == expected.id)
+        .ok_or("登录记录未出现在账号列表中，请检查本机存储")?;
+    if !same_credentials(expected, &current)?
+        || current.credential_owner != CredentialOwner::Console
+    {
+        return Err("登录记录已被其他操作更新，请查看最新账号状态".into());
+    }
+    if paused(&current)
+        || current.access_token.trim().is_empty()
+        || expiry(&current).is_some_and(|t| t <= now_ts())
+    {
+        return Err("登录凭证未通过本机有效性检查，未确认登录成功".into());
+    }
+    Ok(current)
+}
+
 pub(crate) fn renewal_due(account: &WorkbuddyAccount, now: i64) -> bool {
     can_rotate(account)
         && !paused(account)
@@ -142,9 +165,7 @@ pub(super) fn matches_desktop(
     account.credential_owner == CredentialOwner::Desktop
         && account.uid.as_deref().is_some_and(|v| !v.trim().is_empty())
         && account.uid == payload.uid
-        && account.enterprise_id == payload.enterprise_id
-        && workbuddy_oauth::is_intl_domain(account.domain.as_deref())
-            == workbuddy_oauth::is_intl_domain(payload.domain.as_deref())
+        && same_desktop_scope(account, payload)
         && !payload.access_token.trim().is_empty()
         && (payload.access_token != account.access_token
             || (payload.refresh_token.is_some() && payload.refresh_token != account.refresh_token))
@@ -214,6 +235,29 @@ fn mark_error(account: &mut WorkbuddyAccount, message: String) -> AccessError {
     }
 }
 
+// A rejected request can finish after the user has signed in again. Only
+// reuse the replacement when it is the same identity, scope and region.
+fn replacement(
+    original: &WorkbuddyAccount,
+    current: WorkbuddyAccount,
+) -> Result<WorkbuddyAccount, AccessError> {
+    if current.id == original.id
+        && current.uid == original.uid
+        && current.enterprise_id == original.enterprise_id
+        && workbuddy_oauth::is_intl_domain(current.domain.as_deref())
+            == workbuddy_oauth::is_intl_domain(original.domain.as_deref())
+        && !paused(&current)
+        && !current.access_token.trim().is_empty()
+        && current.access_token != original.access_token
+        && expiry(&current).is_none_or(|at| at > now_ts())
+    {
+        return Ok(current);
+    }
+    Err(AccessError::Temporary(
+        "WorkBuddy 登录已更新，请重试".into(),
+    ))
+}
+
 async fn rotate<F, Fut>(
     original: WorkbuddyAccount,
     key: String,
@@ -230,9 +274,7 @@ where
             .map_err(|_| "获取 WorkBuddy 账号锁失败".to_string())?;
         let current = load_account_checked(id)?;
         if !same_credentials(&original, &current)? || paused(&current) {
-            return Err(AccessError::Temporary(
-                "WorkBuddy 登录已更新，请重试".into(),
-            ));
+            return replacement(&original, current);
         }
         let mut retry = BACKOFF.lock().map_err(|_| "续期状态不可用".to_string())?;
         retry.retain(|_, at| at.elapsed() < Duration::from_secs(60));
@@ -262,9 +304,7 @@ where
         .map_err(|_| "获取 WorkBuddy 账号锁失败".to_string())?;
     let mut current = load_account_checked(id)?;
     if !same_credentials(&original, &current)? {
-        return Err(AccessError::Temporary(
-            "WorkBuddy 登录已更新，已丢弃旧续期结果".into(),
-        ));
+        return replacement(&original, current);
     }
     match result {
         Ok(rotated) => {
@@ -403,6 +443,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn delayed_rejection_never_selects_a_different_identity_or_scope() {
+        let old = fixture();
+        let mut next = old.clone();
+        next.access_token = "new".into();
+        next.expires_at = Some(now_ts() + 4000);
+        for field in ["uid", "enterprise_id", "domain", "expires_at", "status"] {
+            let mut changed = next.clone();
+            match field {
+                "uid" => changed.uid = Some("another".into()),
+                "enterprise_id" => changed.enterprise_id = Some("another".into()),
+                "domain" => changed.domain = Some("www.workbuddy.ai".into()),
+                "expires_at" => changed.expires_at = Some(1),
+                _ => changed.status = Some("login_required".into()),
+            }
+            assert!(replacement(&old, changed).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn reauthorize_revoked_account_then_restart() {
+        let phase = "CLE_WB_RELOGIN_TEST_PHASE";
+        let Some(step) = std::env::var_os(phase) else {
+            let dir = std::env::temp_dir().join(format!("cle-wb-relogin-{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir).unwrap();
+            for step in ["reauthorize", "restart"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("workbuddy_account::session::tests::reauthorize_revoked_account_then_restart")
+                    .env("CLE_CONSOLE_DATA_DIR", &dir)
+                    .env(phase, step)
+                    .output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{step}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            }
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        };
+        let dir = get_data_dir().unwrap();
+        assert!(dir.starts_with(std::env::temp_dir()));
+        assert!(dir
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("cle-wb-relogin-"));
+        if step == "reauthorize" {
+            for (i, domain) in ["www.codebuddy.cn", "www.workbuddy.ai"].iter().enumerate() {
+                let payload = |token: &str| {
+                    payload_from_import_value(json!({
+                    "uid":"fixture", "email":"fixture@example.invalid",
+                    "access_token":format!("{token}-{i}"), "refresh_token":format!("renew-{token}-{i}"),
+                    "domain":domain, "expires_at":now_ts()+3600, "status":"normal"
+                })).unwrap()
+                };
+                let mut old = upsert_account(payload("old")).unwrap();
+                mark_error(&mut old, "12153:refresh token revoked".into());
+                old.quota_query_last_error = Some("http=401".into());
+                save_account_file(&old).unwrap();
+                assert!(paused(&load_account_checked(&old.id).unwrap()));
+                let new = upsert_with_owner(payload("new"), CredentialOwner::Console).unwrap();
+                assert_eq!(old.id, new.id);
+                assert!(confirm_console_login(&old).is_err());
+                confirm_console_login(&new).unwrap();
+                assert!(workbuddy_store::save_runtime(
+                    &resolve_account_file_path(&old.id).unwrap(),
+                    &account_value(&old).unwrap(),
+                    false
+                )
+                .is_err());
+            }
+        }
+        let accounts = list_accounts_checked().unwrap();
+        assert_eq!(accounts.len(), 2);
+        for a in accounts {
+            let i = workbuddy_oauth::is_intl_domain(a.domain.as_deref()) as usize;
+            assert_eq!(a.access_token, format!("new-{i}"));
+            assert_eq!(a.refresh_token, Some(format!("renew-new-{i}")));
+            confirm_console_login(&a).unwrap();
+            assert!(can_rotate(&a) && !paused(&a));
+            assert!(a.quota_query_last_error.is_none() && a.token_refresh_last_error.is_none());
+            let checked = access_with(&a.id, Trigger::Demand, |_| async {
+                panic!("do not rotate a fresh login")
+            })
+            .await
+            .unwrap();
+            assert!(same_credentials(&a, &checked).unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn isolated_concurrent_rotation_and_relogin() {
         use std::sync::{
@@ -474,7 +605,7 @@ mod tests {
             },
         )
         .await;
-        assert!(matches!(result, Err(AccessError::Temporary(_))));
+        assert_eq!(result.unwrap().access_token, "relogin");
         let latest = load_account_checked(&account.id).unwrap();
         assert!(!paused(&latest));
         assert_eq!(latest.access_token, "relogin");

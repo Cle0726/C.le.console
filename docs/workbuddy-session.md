@@ -13,7 +13,7 @@
 ## 常见情况
 
 - 查额度失败会保留上次结果。单次额度接口 401 不会使账号退出。
-- 对话遇到 401 后，代理只重试一次。旧请求返回时若凭证已经变更，则使用最新登录。刚续期的一分钟内再次被拒绝，会暂缓重试。
+- 对话收到明确的凭证失效响应时，代理最多重试一次。网关返回的 HTML、空白 401、请求参数错误和模型输入长度超限不会触发续期。旧请求返回时若凭证已经变更，则使用最新登录。刚续期的一分钟内再次被拒绝，会暂缓重试。
 - 续期失败时，明确的授权撤销会暂停后续请求。临时网络错误会短暂退避。新登录不受旧凭证的退避影响。
 - 账号切换、桌面登录同步与续期发生冲突时，优先保留更新的凭证。此时可稍后再试一次。
 - 登录版本标记只在本机代理与控制台之间传递，不会写入上游对话请求。
@@ -30,9 +30,16 @@ cargo test --locked -p cle-console --lib isolated_workbuddy_import_export_roundt
 (cd sidecars/cle-cliproxy && go test -count=1 -run TestWorkbuddy .)
 npm run typecheck
 node scripts/test-workbuddy-management.cjs
+node scripts/test-workbuddy-oauth-ui.cjs
 ```
 
 并发回归使用 16 个模拟请求验证只发起一次续期，同时覆盖延迟到达的 401、续期期间重新授权、撤销后停止重试，以及重读磁盘中的最新凭证。
+
+弹窗测试使用临时 Chrome 配置和模拟授权结果。可用 CHROME_PATH 指定浏览器。重启测试用两个独立进程分别写入和读取国内版、国际版模拟账号，覆盖已撤销账号重新登录和旧响应晚到。
+
+## 正式客户端验证
+
+请在待验证的客户端中用测试账号完成一次网页授权，确认对应账号只显示一次、刷新额度后状态正常。退出并重新启动控制台，检查同一账号仍然可用，再验证一次实际业务操作。两个系统分别记录结果。离线测试和下方的临时目录测试不能替代这一步。
 
 ## 使用测试账号验证登录
 
@@ -55,3 +62,7 @@ PYTHON
 - [DSH 的凭证归属隔离](https://github.com/dingminhua/dsh-connect-workbuddy/pull/476)
 - [DSH 的同会话请求合并](https://github.com/dingminhua/dsh-connect-workbuddy/pull/478)
 - [WorkDaddy 的桌面登录冲突排查](https://github.com/Ghost64847/WorkDaddy/issues/23)
+- [DSH 的网关拒绝与登录失效区分](https://github.com/dingminhua/dsh-connect-workbuddy/issues/316)
+- [Panel 的并发刷新与读取新凭证测试](https://github.com/linguo2625469/workbuddy2api-panel/blob/main/internal/upstream/refresh_singleflight_test.go)
+- [WorkDaddy 的活跃账号冲突测试](https://github.com/Ghost64847/WorkDaddy/blob/main/test/issue-23-active-account-refresh.test.js)
+- [WorkBuddy Bridge 的续期失败处理](https://github.com/hanhan1223/workbuddy-bridge)

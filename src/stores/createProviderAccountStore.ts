@@ -82,6 +82,8 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
     options?.persistCurrentAccountId ?? !hasCurrentAccountResolver;
   const shouldHydrateCurrentAccountId =
     options?.hydrateCurrentAccountId ?? shouldPersistCurrentAccountId;
+  // A response captured before reauthorization must not overwrite a newer list.
+  let listRequest = 0;
   let allowNextEmptyAccountList = false;
   let allowNextEmptyCurrentAccountId = false;
 
@@ -242,9 +244,11 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
     },
 
     fetchAccounts: async () => {
+      const request = ++listRequest;
       set({ loading: true, error: null });
       try {
         const accounts = await service.listAccounts();
+        if (request !== listRequest) return;
         if (accounts.length === 0 && get().accounts.length > 0 && !allowNextEmptyAccountList) {
           console.warn(`[Provider Store] 忽略异常空账号列表，保留本地缓存: ${cacheKey}`);
           set({ loading: false });
@@ -256,9 +260,9 @@ export function createProviderAccountStore<TAccount extends ProviderAccountAugme
         persistAccountsCache(mapped);
         await get().fetchCurrentAccountId();
       } catch (e) {
-        set({ error: String(e), loading: false });
+        if (request === listRequest) set({ error: String(e), loading: false });
       } finally {
-        allowNextEmptyAccountList = false;
+        if (request === listRequest) allowNextEmptyAccountList = false;
       }
     },
 

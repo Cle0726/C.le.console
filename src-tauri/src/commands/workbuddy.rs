@@ -246,9 +246,9 @@ pub async fn workbuddy_oauth_login_complete(
 ) -> Result<WorkbuddyAccount, String> {
     let result: Result<WorkbuddyAccount, String> = async {
         let payload = workbuddy_oauth::complete_login(&login_id).await?;
-        let mut account = workbuddy_account::upsert_with_owner(payload, CredentialOwner::Console)?;
-        account = refresh_workbuddy_account_after_login(account).await;
-        Ok(account)
+        let account = workbuddy_account::upsert_with_owner(payload, CredentialOwner::Console)?;
+        let _ = refresh_workbuddy_account_after_login(account.clone()).await;
+        workbuddy_account::confirm_console_login(&account)
     }
     .await;
 

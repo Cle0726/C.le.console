@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - 'fix/workbuddy-*'
 
 permissions:
   contents: read
@@ -47,8 +48,14 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: TypeScript typecheck
-        run: npm run typecheck
+      - name: TypeScript typecheck and frontend build
+        run: npm run build
+
+      - name: WorkBuddy login UI with synthetic OAuth responses
+        run: |
+          node scripts/test-workbuddy-management.cjs
+          if ($LASTEXITCODE -ne 0) { throw 'WorkBuddy account store regression failed' }
+          node scripts/test-workbuddy-oauth-ui.cjs
 
       - name: Prepare compile-only sidecar placeholders
         shell: pwsh
@@ -71,6 +78,14 @@ jobs:
           Write-Host 'Created compile-only placeholders. Release builds still build/restore real sidecars.'
 
       - name: Rust compile check
+        if: ${{ !startsWith(github.ref, 'refs/heads/fix/workbuddy-') }}
         env:
           CLE_SKIP_CLIPROXY_BUILD: '1'
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Test Windows login, storage and restart on WorkBuddy fix branches
+        if: startsWith(github.ref, 'refs/heads/fix/workbuddy-')
+        shell: pwsh
+        env:
+          CLE_SKIP_CLIPROXY_BUILD: '1'
+        run: ./scripts/test-windows-lib.ps1

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 mod session;
-pub(crate) use session::{access, generation, paused, renewal_due, AccessError, Trigger};
+pub(crate) use session::{access, confirm_console_login, generation, paused, renewal_due, AccessError, Trigger};
 use tauri::Emitter;
 
 use crate::models::workbuddy::{
@@ -1586,6 +1586,12 @@ pub fn write_account_to_default_client(account: &WorkbuddyAccount) -> Result<(),
     Ok(())
 }
 
+fn same_desktop_scope(account: &WorkbuddyAccount, imported: &WorkbuddyOAuthCompletePayload) -> bool {
+    account.enterprise_id == imported.enterprise_id
+        && workbuddy_oauth::is_intl_domain(account.domain.as_deref())
+            == workbuddy_oauth::is_intl_domain(imported.domain.as_deref())
+}
+
 pub(crate) fn verify_default_client_credentials(account: &WorkbuddyAccount) -> Result<(), String> {
     let imported = import_payload_from_local()?
         .ok_or_else(|| "WorkBuddy 启动后登录凭证缺失或已被客户端登出".to_string())?;
@@ -1593,7 +1599,7 @@ pub(crate) fn verify_default_client_credentials(account: &WorkbuddyAccount) -> R
         (Some(expected), Some(actual)) => expected == actual,
         _ => account.access_token == imported.access_token,
     };
-    if !same_identity || account.enterprise_id != imported.enterprise_id {
+    if !same_identity || !same_desktop_scope(account, &imported) {
         return Err("WorkBuddy 启动后凭证与目标账号不一致，切换未确认".to_string());
     }
     Ok(())
@@ -1608,6 +1614,9 @@ pub(crate) fn resolve_current_account_id(accounts: &[WorkbuddyAccount]) -> Optio
             if let Some(account_id) = accounts
                 .iter()
                 .find(|account| {
+                    if !same_desktop_scope(account, &payload) {
+                        return false;
+                    }
                     let existing_uid = normalize_identity(account.uid.as_deref());
                     let existing_email = normalize_email_identity(Some(account.email.as_str()));
                     account_matches_payload_identity(

@@ -181,9 +181,19 @@ attempts:
 		if err != nil {
 			return nil, err
 		}
-		if response.StatusCode == 401 && attempt == 0 {
+		if response.StatusCode == http.StatusUnauthorized {
+			// A gateway can return a generic 401 page even for a working session.
+			// Never redeem a refresh token on the strength of that page alone.
+			payload, readErr := io.ReadAll(io.LimitReader(response.Body, 64<<10))
 			_ = response.Body.Close()
-			continue
+			status, message := workbuddyBusinessError(payload)
+			if readErr != nil || status == 0 || status == http.StatusBadGateway {
+				return workbuddyErrorResponse(original, http.StatusBadGateway, "WorkBuddy 网关拒绝请求，未确认登录失效，请稍后重试"), nil
+			}
+			if status == http.StatusUnauthorized && attempt == 0 {
+				continue
+			}
+			return workbuddyErrorResponse(original, status, message), nil
 		}
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			return workbuddyClassifyHTTPError(original, response), nil
@@ -392,6 +402,20 @@ func prepareWorkbuddyBody(raw []byte) ([]byte, bool, error) {
 	return encoded, streaming, err
 }
 
+// Count only authentication failures, not model token limits or missing session IDs.
+func workbuddyAuthFailure(code, message string) bool {
+	switch strings.ToLower(code) {
+	case "12153", "invalid_token", "token_expired", "expired_token", "session_expired", "invalid_grant":
+		return true
+	}
+	for _, marker := range []string{"invalid_token", "invalid access token", "access token expired", "token has expired", "token expired", "session expired", "session has expired", "token 已过期", "token已过期", "登录已失效", "登录已过期", "会话已过期"} {
+		if strings.Contains(message, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func workbuddyBusinessError(raw []byte) (int, string) {
 	var payload map[string]any
 	if json.Unmarshal(raw, &payload) != nil {
@@ -406,6 +430,11 @@ func workbuddyBusinessError(raw []byte) (int, string) {
 	if errorExists {
 		if e, ok := payload["error"].(map[string]any); ok {
 			message = firstStringField(e, "message", "msg")
+			if nestedCode, ok := e["code"]; ok {
+				code = nestedCode
+			}
+		} else if errCode, ok := payload["error"].(string); ok {
+			code = errCode
 		}
 	}
 	if message == "" {
@@ -415,12 +444,12 @@ func workbuddyBusinessError(raw []byte) (int, string) {
 	status := http.StatusBadGateway
 	if workbuddyQuotaExhausted(message) || fmt.Sprint(code) == workbuddyQuotaExhaustedCode {
 		status = http.StatusPaymentRequired
-	} else if strings.Contains(lower, "session") || strings.Contains(lower, "token") || fmt.Sprint(code) == "12153" {
-		status = http.StatusUnauthorized
-	} else if strings.Contains(lower, "rate") || fmt.Sprint(code) == "6004" {
-		status = http.StatusTooManyRequests
 	} else if fmt.Sprint(code) == "11128" || strings.Contains(lower, "unapproved channel") {
 		status = http.StatusForbidden
+	} else if strings.Contains(lower, "rate limit") || fmt.Sprint(code) == "6004" {
+		status = http.StatusTooManyRequests
+	} else if workbuddyAuthFailure(fmt.Sprint(code), lower) {
+		status = http.StatusUnauthorized
 	}
 	return status, message
 }

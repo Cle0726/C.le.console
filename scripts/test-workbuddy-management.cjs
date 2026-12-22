@@ -53,7 +53,34 @@ function loadTypeScript(relativePath, dependencies) {
   assert(capability.permissions.includes('fs:allow-stat'), 'backup size check requires stat permission');
   assert(capability.windows.includes('multi-model-api-console'), 'embedded backup actions need the same capability');
   assert(!capability.windows.some(label => label === '*' || label.startsWith('extension-login')), 'remote authorization windows must remain isolated');
-  console.log('WorkBuddy frontend: 10 offline regression checks passed.');
+  // The pre-login list can arrive after the OAuth callback has already reloaded it.
+  const { createProviderAccountStore } = loadTypeScript('src/stores/createProviderAccountStore.ts', {
+    zustand: require('zustand'),
+    '../utils/accountSyncEvents': {},
+  });
+  const pending = [];
+  const store = createProviderAccountStore('fixture', {
+    listAccounts: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+  }, {
+    getDisplayEmail: () => 'test@example.invalid',
+    getPlanBadge: () => 'test',
+    getUsage: () => ({}),
+  }, { platformId: 'workbuddy' });
+  const before = store.getState().fetchAccounts();
+  const after = store.getState().fetchAccounts();
+  pending[1].resolve([{ id: 'same', status: 'normal' }]);
+  await after;
+  pending[0].resolve([{ id: 'same', status: 'login_required' }]);
+  await before;
+  assert.equal(store.getState().accounts[0].status, 'normal', 'late list restored revoked status');
+  const fail = store.getState().fetchAccounts();
+  const ok = store.getState().fetchAccounts();
+  pending[3].resolve([{ id: 'same', status: 'normal' }]);
+  await ok;
+  pending[2].reject(new Error('login_required'));
+  await fail;
+  assert.equal(store.getState().error, null, 'stale error survived reauthorization');
+  console.log('WorkBuddy frontend: 12 offline regression checks passed.');
 })().catch((error) => {
   console.error(error);
   process.exitCode = 1;

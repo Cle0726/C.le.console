@@ -1897,6 +1897,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
   );
 
   const completeOauthSuccess = useCallback(async () => {
+    const completedAttempt = oauthAttemptSeqRef.current;
     oauthLog('授权完成并保存成功', {
       loginId: oauthLoginIdRef.current,
     });
@@ -1907,6 +1908,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
         reason: 'oauth',
       });
     }
+    if (completedAttempt !== oauthAttemptSeqRef.current) return;
     setAddStatus('success');
     setAddMessage(
       config.resolveOauthSuccessMessage?.() ?? t('common.shared.oauth.success', '授权成功'),
@@ -1928,6 +1930,7 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
     setOauthManualCallbackSubmitting(false);
     setOauthManualCallbackError(null);
     setTimeout(() => {
+      if (completedAttempt !== oauthAttemptSeqRef.current) return;
       setShowAddModal(false);
       resetAddModalState();
     }, 1200);
@@ -2053,9 +2056,11 @@ export function useProviderAccountsPage<TAccount extends ProviderAccountBase>(
 
   // Auto-prepare OAuth when modal opens on oauth tab
   useEffect(() => {
-    if (!showAddModal || !oauthTabKeys.includes(addTab) || oauthUrl) return;
+    // Success clears the URL before the modal closes. That render must not
+    // start a second authorization or replace the just-completed login.
+    if (!showAddModal || addStatus !== 'idle' || !oauthTabKeys.includes(addTab) || oauthUrl || oauthPrepareError) return;
     prepareOauthUrl();
-  }, [showAddModal, addTab, oauthUrl, prepareOauthUrl, oauthTabKeys]);
+  }, [showAddModal, addStatus, addTab, oauthUrl, oauthPrepareError, prepareOauthUrl, oauthTabKeys]);
 
   // Cancel OAuth when modal closes or tab changes
   useEffect(() => {
