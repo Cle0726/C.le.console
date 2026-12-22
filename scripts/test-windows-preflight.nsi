@@ -6,7 +6,7 @@ RequestExecutionLevel user
 !macro CheckIfAppIsRunning executableName productName
   DetailPrint "Check ${executableName}"
 !macroend
-!include "${__FILEDIR__}/../src-tauri/windows/installer-hooks.nsh"
+!include "${__FILEDIR__}\..\src-tauri\windows\installer-hooks.nsh"
 !define MAINBINARYNAME "C.le.控制台"
 !define PRODUCTNAME "C.le.控制台"
 Section Install

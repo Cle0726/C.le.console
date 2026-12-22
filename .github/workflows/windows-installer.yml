@@ -22,7 +22,7 @@ jobs:
           $compiler = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
           if (!(Test-Path $compiler)) { choco install nsis -y --no-progress }
           $script = (Resolve-Path scripts/test-windows-preflight.nsi).Path
-          & $compiler -INPUTCHARSET UTF8 $script
+          & $compiler /INPUTCHARSET UTF8 $script
       - name: Reproduce and resolve locked proxy
         env:
           CLE_RUNNER_ENV: ${{ runner.environment }}

@@ -1,4 +1,4 @@
-﻿!define CLE_CLEANUP_PATH "${__FILEDIR__}/../../sidecars/cle-cliproxy/bin/installer-cleanup.exe"
+﻿!define CLE_CLEANUP_PATH "${__FILEDIR__}\..\..\sidecars\cle-cliproxy\bin\installer-cleanup.exe"
 
 ; Appending "\." to $INSTDIR prevents a trailing backslash from escaping the
 ; closing quote in Windows CommandLineToArgvW.
