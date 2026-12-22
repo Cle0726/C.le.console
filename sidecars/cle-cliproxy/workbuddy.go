@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	internalutil "github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"io"
@@ -82,12 +83,17 @@ func (e *workbuddyExecutor) ExecuteStream(ctx context.Context, auth *coreauth.Au
 }
 
 type workbuddyRoundTripper struct{ base http.RoundTripper }
+
+var errWorkbuddyLogin = errors.New("WorkBuddy 授权已失效，请重新授权")
+var errWorkbuddyExternal = errors.New("请在 WorkBuddy 桌面端更新登录，或在控制台独立授权")
+
 type workbuddyCredential struct {
-	Headers map[string]string `json:"headers"`
-	BaseURL string            `json:"baseUrl"`
+	Generation string            `json:"generation"`
+	Headers    map[string]string `json:"headers"`
+	BaseURL    string            `json:"baseUrl"`
 }
 
-func workbuddyCurrentCredential(ctx context.Context, endpoint, key string, refresh bool) (*workbuddyCredential, error) {
+func workbuddyCurrentCredential(ctx context.Context, endpoint, key, previous string, refresh bool) (*workbuddyCredential, error) {
 	parsed, err := url.Parse(endpoint)
 	if err != nil || parsed.Scheme != "http" || parsed.Hostname() != "127.0.0.1" || !strings.HasPrefix(parsed.Path, "/credentials/") {
 		return nil, fmt.Errorf("invalid WorkBuddy credential bridge")
@@ -100,6 +106,9 @@ func workbuddyCurrentCredential(ctx context.Context, endpoint, key string, refre
 		return nil, err
 	}
 	req.Header.Set("Authorization", key)
+	if refresh && previous != "" {
+		req.Header.Set("X-Cle-Session-Generation", previous)
+	}
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 40 * time.Second}
 	defer client.CloseIdleConnections()
 	response, err := client.Do(req)
@@ -107,8 +116,14 @@ func workbuddyCurrentCredential(ctx context.Context, endpoint, key string, refre
 		return nil, fmt.Errorf("WorkBuddy 凭证管理连接失败: %w", err)
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("WorkBuddy 登录不可用，请在 C.le 账号页刷新或重新登录")
+	switch response.StatusCode {
+	case http.StatusOK:
+	case http.StatusUnauthorized:
+		return nil, errWorkbuddyLogin
+	case http.StatusConflict:
+		return nil, errWorkbuddyExternal
+	default:
+		return nil, fmt.Errorf("WorkBuddy 凭证服务暂不可用，请稍后重试")
 	}
 	var credential workbuddyCredential
 	err = json.NewDecoder(io.LimitReader(response.Body, 64<<10)).Decode(&credential)
@@ -133,12 +148,18 @@ func (t *workbuddyRoundTripper) RoundTrip(original *http.Request) (*http.Respons
 	}
 	endpoint := original.Header.Get(workbuddyCredentialHeader)
 	key := original.Header.Get("Authorization")
+	previous := ""
 attempts:
 	for attempt := 0; attempt < 2; attempt++ {
-		credential, err := workbuddyCurrentCredential(original.Context(), endpoint, key, attempt > 0)
+		credential, err := workbuddyCurrentCredential(original.Context(), endpoint, key, previous, attempt > 0)
 		if err != nil {
-			return workbuddyErrorResponse(original, http.StatusUnauthorized, err.Error()), nil
+			status := http.StatusServiceUnavailable
+			if errors.Is(err, errWorkbuddyLogin) || errors.Is(err, errWorkbuddyExternal) {
+				status = http.StatusUnauthorized
+			}
+			return workbuddyErrorResponse(original, status, err.Error()), nil
 		}
+		previous = credential.Generation
 		request := original.Clone(original.Context())
 		request.Header = make(http.Header)
 		for name, value := range credential.Headers {

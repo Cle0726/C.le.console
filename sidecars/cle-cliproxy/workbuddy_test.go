@@ -113,9 +113,12 @@ func workbuddyTestBridge(t *testing.T) *httptest.Server {
 		}
 		token := "original"
 		if r.URL.Query().Get("refresh") == "1" {
+			if r.Header.Get("X-Cle-Session-Generation") != "fixture-generation" {
+				t.Error("401 retry did not carry the rejected session generation")
+			}
 			token = "refreshed"
 		}
-		_ = json.NewEncoder(w).Encode(workbuddyCredential{BaseURL: "https://copilot.tencent.com", Headers: map[string]string{"Authorization": "Bearer " + token, "X-IDE-Name": "WorkBuddy"}})
+		_ = json.NewEncoder(w).Encode(workbuddyCredential{Generation: "fixture-generation", BaseURL: "https://copilot.tencent.com", Headers: map[string]string{"Authorization": "Bearer " + token, "X-IDE-Name": "WorkBuddy"}})
 	}))
 }
 
@@ -134,7 +137,7 @@ func TestWorkbuddyRefreshes401AndConvertsHTTP200BusinessFailures(t *testing.T) {
 			attempts := 0
 			transport := &workbuddyRoundTripper{base: workbuddyTestTransport(func(r *http.Request) (*http.Response, error) {
 				attempts++
-				if r.Header.Get(workbuddyCredentialHeader) != "" || r.URL.Host != "copilot.tencent.com" {
+				if r.Header.Get("X-Cle-Session-Generation") != "" || r.Header.Get(workbuddyCredentialHeader) != "" || r.URL.Host != "copilot.tencent.com" {
 					t.Fatal("leaked internal header or incorrect upstream")
 				}
 				if attempts == 1 {
@@ -384,5 +387,26 @@ func TestWorkbuddyIntlGetsConversationHeadersCnUnchanged(t *testing.T) {
 	setWorkbuddyRegionHeaders(cn, "copilot.tencent.com")
 	if len(cn) != 1 {
 		t.Fatalf("cn headers changed: %v", cn)
+	}
+}
+
+func TestWorkbuddyBridgeFailureStatus(t *testing.T) {
+	for _, tc := range []struct{ bridge, want int }{{401, 401}, {409, 401}, {500, 503}, {503, 503}} {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.bridge)
+			_, _ = w.Write([]byte("private fixture detail"))
+		}))
+		request, _ := http.NewRequest("POST", "https://copilot.tencent.com/v2/chat/completions", strings.NewReader(`{"model":"workbuddy/hy3","messages":[{"role":"user","content":"hello"}]}`))
+		request.Header.Set(workbuddyCredentialHeader, s.URL+"/credentials/account")
+		response, err := (&workbuddyRoundTripper{}).RoundTrip(request)
+		s.Close()
+		if err != nil || response.StatusCode != tc.want {
+			t.Fatalf("bridge %d: response=%v err=%v", tc.bridge, response, err)
+		}
+		body, _ := io.ReadAll(response.Body)
+		response.Body.Close()
+		if bytes.Contains(body, []byte("private fixture detail")) || tc.want == 503 && bytes.Contains(body, []byte("授权")) {
+			t.Fatalf("incorrect failure detail %s", body)
+		}
 	}
 }

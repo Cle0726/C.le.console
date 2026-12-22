@@ -1348,6 +1348,7 @@ fn write_launch_files(config: &MultiModelApiConfig) -> Result<MultiModelLaunch, 
             "workbuddy" => {
                 let managed_id = workbuddy_id.ok_or("WorkBuddy 代理账号必须关联 C.le 已登录账号")?;
                 let managed = workbuddy_account::load_account(managed_id).ok_or("WorkBuddy 账号已删除")?;
+                if workbuddy_account::paused(&managed) { continue; }
                 providers.insert("workbuddy".to_string());
                 let mapped_models = models.iter().flat_map(|model| {
                     let upstream = model.id.strip_prefix("workbuddy/").unwrap_or(&model.id);

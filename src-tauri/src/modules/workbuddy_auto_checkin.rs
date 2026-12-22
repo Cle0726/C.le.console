@@ -427,7 +427,8 @@ pub async fn run_workbuddy_auto_checkin_cycle_if_needed(
         return Ok("disabled".to_string());
     }
 
-    let accounts = workbuddy_account::list_accounts();
+    let mut accounts = workbuddy_account::list_accounts();
+    accounts.retain(|account| !workbuddy_account::paused(account));
     if accounts.is_empty() {
         if force {
             add_log_record(WorkbuddyAutoCheckinLogRecord {
@@ -848,6 +849,7 @@ mod tests {
 
         let accounts = vec![
             WorkbuddyAccount {
+                credential_owner: Default::default(),
                 id: "acc_1".to_string(),
                 email: "acc1@example.com".to_string(),
                 uid: None,
@@ -884,6 +886,7 @@ mod tests {
                 last_used: 0,
             },
             WorkbuddyAccount {
+                credential_owner: Default::default(),
                 id: "acc_2".to_string(),
                 email: "acc2@example.com".to_string(),
                 uid: None,

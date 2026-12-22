@@ -342,10 +342,10 @@ export function CodebuddySuiteAccountsSharedView<TAccount extends CodebuddySuite
       const requiresLogin = isAccountLoginRequired(
         account.status,
         account.status_reason,
-        account.quota_query_last_error,
+        platformConfig.quickSettingsType === 'workbuddy' ? undefined : account.quota_query_last_error,
       );
       const hasStatusError = isAccountRefreshError(account.status) || requiresLogin || !!(account.quota_query_last_error || account.token_refresh_last_error);
-      const statusTitle = account.status_reason || account.quota_query_last_error || undefined;
+      const statusTitle = account.status_reason || account.token_refresh_last_error || account.quota_query_last_error || undefined;
       return (
         <div key={groupKey ? `${groupKey}-${account.id}` : account.id}
           className={`ghcp-account-card ${isCurrent ? 'current' : ''} ${isSelected ? 'selected' : ''}`}>
@@ -403,10 +403,10 @@ export function CodebuddySuiteAccountsSharedView<TAccount extends CodebuddySuite
       const requiresLogin = isAccountLoginRequired(
         account.status,
         account.status_reason,
-        account.quota_query_last_error,
+        platformConfig.quickSettingsType === 'workbuddy' ? undefined : account.quota_query_last_error,
       );
       const hasStatusError = isAccountRefreshError(account.status) || requiresLogin || !!(account.quota_query_last_error || account.token_refresh_last_error);
-      const statusTitle = account.status_reason || account.quota_query_last_error || undefined;
+      const statusTitle = account.status_reason || account.token_refresh_last_error || account.quota_query_last_error || undefined;
       return (
         <tr key={account.id} className={`${isCurrent ? 'current-row' : ''} ${isSelected ? 'selected-row' : ''}`}>
           <td><input type="checkbox" checked={isSelected} onChange={() => toggleSelect(account.id)} /></td>

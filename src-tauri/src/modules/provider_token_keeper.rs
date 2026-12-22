@@ -712,71 +712,25 @@ async fn refresh_due_workbuddy_accounts() -> bool {
         }
     };
 
-    let current_id = workbuddy_account::resolve_current_account_id(&accounts);
     let mut refreshed_any = false;
-    let mut attempted_refreshes = 0usize;
-
+    let mut attempts = 0usize;
     for account in accounts {
-        if account.status.as_deref() == Some("login_required") {
-            continue;
-        }
-        if reached_platform_refresh_limit(attempted_refreshes) {
-            break;
-        }
-        let expires_at = crate::modules::workbuddy_oauth::token_expires_at(
-            &serde_json::json!({"expiresAt": account.expires_at}),
-            &account.access_token,
-            now_ts(),
-        );
-        if !expires_at_seconds_due(expires_at) {
-            continue;
-        }
-
+        if reached_platform_refresh_limit(attempts) { break; }
+        if !workbuddy_account::renewal_due(&account, now_ts()) { continue; }
         let key = format!("workbuddy:{}", account.id);
-        if !allow_attempt(&key) {
-            continue;
-        }
-
-        attempted_refreshes += 1;
-        match workbuddy_account::refresh_account_detailed(&account.id).await {
-            Ok((updated, diagnostics)) => {
-                if !diagnostics.token_refreshed {
-                    mark_attempt_failure(&key);
-                    logger::log_warn(&format!(
-                        "[TokenKeeper][WorkBuddy] 凭证未刷新，进入退避: account_id={}, error={}",
-                        updated.id,
-                        diagnostics
-                            .error_message()
-                            .unwrap_or_else(|| "未返回刷新凭证".to_string())
-                    ));
-                    continue;
-                }
+        if !allow_attempt(&key) { continue; }
+        attempts += 1;
+        match workbuddy_account::access(&account.id, workbuddy_account::Trigger::Keeper).await {
+            Ok(updated) => {
                 clear_attempt_backoff(&key);
-                refreshed_any = true;
-                if current_id.as_deref() == Some(updated.id.as_str()) {
-                    if let Err(err) = workbuddy_account::sync_account_to_default_client(&updated.id)
-                    {
-                        logger::log_warn(&format!(
-                            "[TokenKeeper][WorkBuddy] 当前本地登录回写失败: account_id={}, error={}",
-                            updated.id, err
-                        ));
-                    }
-                }
-                logger::log_info(&format!(
-                    "[TokenKeeper][WorkBuddy] 凭证刷新成功: account_id={}, email={}, quota_refreshed={}",
-                    updated.id, updated.email, diagnostics.quota_refreshed
-                ));
+                refreshed_any |= updated.token_refreshed_at != account.token_refreshed_at;
             }
             Err(err) => {
                 mark_attempt_failure(&key);
-                logger::log_warn(&format!(
-                    "[TokenKeeper][WorkBuddy] Token 保活失败，进入退避: account_id={}, error={}",
-                    account.id, err
-                ));
+                logger::log_warn(&format!("[TokenKeeper][WorkBuddy] 续期暂停: {err}"));
             }
         }
     }
-
     refreshed_any
 }
 

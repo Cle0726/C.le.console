@@ -150,7 +150,7 @@ pub(crate) fn token_expires_at(data: &Value, access_token: &str, now: i64) -> Op
 }
 
 fn validate_api_body(body: &Value, http_status: u16, action: &str) -> Result<(), String> {
-    let code = body.get("code").and_then(|value| value.as_i64());
+    let code = body.get("code").and_then(|value| value.as_i64().or_else(|| value.as_str()?.parse().ok()));
     let message = body
         .get("message")
         .or_else(|| body.get("msg"))
@@ -158,8 +158,8 @@ fn validate_api_body(body: &Value, http_status: u16, action: &str) -> Result<(),
         .unwrap_or("响应未包含错误说明");
     if !(200..300).contains(&http_status) {
         return Err(format!(
-            "{}失败 (http={}): {}",
-            action, http_status, message
+            "{}失败 (http={}, code={}): {}",
+            action, http_status, code.unwrap_or(-1), message
         ));
     }
     if !matches!(code, Some(0 | 200)) {
@@ -181,7 +181,7 @@ async fn read_api_response(response: reqwest::Response, action: &str) -> Result<
     let body = response
         .json::<Value>()
         .await
-        .map_err(|error| format!("解析{}响应失败 (http={}): {}", action, status, error))?;
+        .map_err(|error| format!("解析{}响应失败 (http={}): {}", action, status, error.without_url()))?;
     validate_api_body(&body, status, action)?;
     Ok(body)
 }
@@ -306,10 +306,7 @@ async fn start_login_with_platform(intl: bool) -> Result<WorkbuddyOAuthStartResp
         });
     }
 
-    logger::log_info(&format!(
-        "[WorkBuddy OAuth] 登录已启动: login_id={}, state={}",
-        login_id, state
-    ));
+    logger::log_info("[WorkBuddy OAuth] 登录已启动");
 
     Ok(WorkbuddyOAuthStartResponse {
         login_id,
@@ -427,6 +424,13 @@ pub async fn complete_login(login_id: &str) -> Result<WorkbuddyOAuthCompletePayl
                                     }
                                 };
 
+                                // Cancellation or another login can occur during either HTTP request.
+                                let pending = PENDING_OAUTH_STATE.lock().map_err(|_| "获取锁失败".to_string())?;
+                                if !pending.as_ref().is_some_and(|s|
+                                    s.login_id == login_id && !s.cancelled && s.expires_at > now_timestamp()
+                                ) {
+                                    return Err("本次授权已取消、超时或被新登录替代".into());
+                                }
                                 return Ok(WorkbuddyOAuthCompletePayload {
                                     email,
                                     uid,
@@ -456,15 +460,12 @@ pub async fn complete_login(login_id: &str) -> Result<WorkbuddyOAuthCompletePayl
                 }
             }
             Err(e) => {
-                logger::log_warn(&format!("[WorkBuddy OAuth] 轮询 token 请求失败:{}", e));
+                logger::log_warn(&format!("[WorkBuddy OAuth] 轮询 token 请求失败:{}", e.without_url()));
             }
         }
 
         if now_timestamp() - start > OAUTH_TIMEOUT_SECONDS as i64 {
-            let mut pending = PENDING_OAUTH_STATE
-                .lock()
-                .map_err(|_| "获取锁失败".to_string())?;
-            *pending = None;
+            clear_pending_login(login_id)?;
             return Err("登录超时".to_string());
         }
 
@@ -526,7 +527,7 @@ async fn fetch_account_info(
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("请求 login/account 失败:{}", e))?;
+        .map_err(|e| format!("请求 login/account 失败:{}", e.without_url()))?;
 
     let body = read_api_response(resp, "读取 login/account").await?;
 
@@ -604,16 +605,6 @@ pub async fn refresh_token(
         .map_err(|e| format!("刷新 token 失败:{}", e))?;
 
     let body = read_api_response(resp, "刷新 token").await?;
-
-    let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code != 0 && code != 200 {
-        let msg = body
-            .get("message")
-            .or_else(|| body.get("msg"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown error");
-        return Err(format!("刷新 token 失败 (code={}): {}", code, msg));
-    }
 
     let data = body
         .get("data")
@@ -861,12 +852,13 @@ fn rotated_account(
     ) {
         next.refresh_token = Some(refresh);
     }
-    next.expires_at = token_expires_at(data, &next.access_token, now).or(account.expires_at);
+    next.expires_at = token_expires_at(data, &next.access_token, now)
+        .or_else(|| (next.access_token == account.access_token).then_some(account.expires_at).flatten());
     next.refresh_expires_at = next
         .refresh_token
         .as_deref()
         .and_then(|refresh| refresh_token_expires_at(data, refresh, now))
-        .or(account.refresh_expires_at);
+        .or_else(|| (next.refresh_token == account.refresh_token).then_some(account.refresh_expires_at).flatten());
     if let Some(domain) = normalize_non_empty(data.get("domain").and_then(Value::as_str)) {
         next.domain = Some(domain);
     }
@@ -1027,12 +1019,13 @@ pub(crate) async fn quota_payload_for_account(
 
 pub async fn build_payload_from_token(
     access_token: &str,
+    domain: Option<&str>,
 ) -> Result<WorkbuddyOAuthCompletePayload, String> {
     let client = build_client()?;
 
     let url = format!(
         "{}{}/accounts",
-        WORKBUDDY_API_ENDPOINT, WORKBUDDY_API_PREFIX
+        api_endpoint(domain), WORKBUDDY_API_PREFIX
     );
 
     let resp = client
@@ -1092,11 +1085,11 @@ pub async fn build_payload_from_token(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    let dosage = fetch_dosage_notify(access_token, uid.as_deref(), enterprise_id.as_deref(), None)
+    let dosage = fetch_dosage_notify(access_token, uid.as_deref(), enterprise_id.as_deref(), domain)
         .await
         .ok();
 
-    let payment = fetch_payment_type(access_token, uid.as_deref(), enterprise_id.as_deref(), None)
+    let payment = fetch_payment_type(access_token, uid.as_deref(), enterprise_id.as_deref(), domain)
         .await
         .ok();
 
@@ -1104,7 +1097,7 @@ pub async fn build_payload_from_token(
         access_token,
         uid.as_deref(),
         enterprise_id.as_deref(),
-        None,
+        domain,
     )
     .await
     .ok();
@@ -1172,7 +1165,7 @@ pub async fn build_payload_from_token(
         refresh_token: None,
         token_type: Some("Bearer".to_string()),
         expires_at: token_expires_at(&Value::Null, access_token, now_timestamp()),
-        domain: None,
+        domain: domain.map(str::to_owned),
         plan_type: None,
         dosage_notify_code,
         dosage_notify_zh,

@@ -632,10 +632,11 @@ export function useAutoRefresh() {
                 await refreshAllWorkbuddyTokens();
               },
               runCurrentRefresh: async () => {
-                await runProviderCurrentRefresh(
-                  fetchCurrentWorkbuddyAccountId,
-                  refreshWorkbuddyToken,
-                );
+                const id = await fetchCurrentWorkbuddyAccountId();
+                if (!id) return;
+                const current = useWorkbuddyAccountStore.getState().accounts.find((item) => item.id === id);
+                if (current?.status === 'login_required') return;
+                await refreshWorkbuddyToken(id);
               },
             },
             {

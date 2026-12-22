@@ -3,11 +3,12 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+mod session;
+pub(crate) use session::{access, generation, paused, renewal_due, AccessError, Trigger};
 use tauri::Emitter;
 
 use crate::models::workbuddy::{
-    WorkbuddyAccount, WorkbuddyAccountIndex, WorkbuddyOAuthCompletePayload,
+    CredentialOwner, WorkbuddyAccount, WorkbuddyAccountIndex, WorkbuddyOAuthCompletePayload,
 };
 use crate::modules::{
     account, account_singleflight::SingleFlight, credential_store as workbuddy_store, logger,
@@ -30,27 +31,6 @@ lazy_static::lazy_static! {
 
 fn now_ts() -> i64 {
     chrono::Utc::now().timestamp()
-}
-
-fn is_login_required_error(message: &str) -> bool {
-    let normalized = message.trim().to_ascii_lowercase();
-    [
-        "invalid_grant",
-        "unauthorized",
-        "authentication required",
-        "login required",
-        "session expired",
-        "missing refresh token",
-        "invalid refresh token",
-        "refresh_token missing",
-        "重新登录",
-        "会话已过期",
-        "http 401",
-        "http=401",
-        "code=401",
-    ]
-    .iter()
-    .any(|marker| normalized.contains(marker))
 }
 
 fn get_data_dir() -> Result<PathBuf, String> {
@@ -102,8 +82,14 @@ pub fn load_account(account_id: &str) -> Option<WorkbuddyAccount> {
 
 fn load_account_checked(account_id: &str) -> Result<WorkbuddyAccount, String> {
     let path = resolve_account_file_path(account_id)?;
-    serde_json::from_value(workbuddy_store::load(&path)?)
-        .map_err(|_| "WorkBuddy 账号结构无效；原文件已保留".into())
+    let mut account: WorkbuddyAccount = serde_json::from_value(workbuddy_store::load(&path)?)
+        .map_err(|_| "WorkBuddy 账号结构无效；原文件已保留".to_string())?;
+    // Older builds promoted an isolated quota 401 to a login failure.
+    if account.status.as_deref() == Some(LOGIN_REQUIRED_STATUS) && !paused(&account) {
+        account.status = Some("normal".into());
+        account.status_reason = None;
+    }
+    Ok(account)
 }
 
 fn account_value(account: &WorkbuddyAccount) -> Result<Value, String> {
@@ -111,8 +97,7 @@ fn account_value(account: &WorkbuddyAccount) -> Result<Value, String> {
 }
 
 fn same_credentials(a: &WorkbuddyAccount, b: &WorkbuddyAccount) -> Result<bool, String> {
-    Ok(workbuddy_store::fingerprint(&account_value(a)?)
-        == workbuddy_store::fingerprint(&account_value(b)?))
+    Ok(generation(a)? == generation(b)?)
 }
 
 fn save_account_file(account: &WorkbuddyAccount) -> Result<(), String> {
@@ -431,7 +416,33 @@ fn apply_payload(account: &mut WorkbuddyAccount, payload: WorkbuddyOAuthComplete
     account.last_used = now_ts();
 }
 
+fn accept_session(account: &mut WorkbuddyAccount, payload: WorkbuddyOAuthCompletePayload, owner: CredentialOwner) {
+    // Never combine the previous session's refresh token or timestamps with a new login.
+    if owner == CredentialOwner::Console || account.access_token != payload.access_token
+        || payload.refresh_token.as_ref().is_some_and(|v| Some(v) != account.refresh_token.as_ref())
+    {
+        // Token-only backups retain their historical refresh value for export.
+        // Imported records never have permission to redeem that value.
+        if owner != CredentialOwner::Imported || payload.refresh_token.is_some() {
+            account.refresh_token = None;
+            account.refresh_expires_at = None;
+        }
+        account.expires_at = None;
+        account.auth_raw = None;
+        account.token_refreshed_at = None;
+        account.token_refresh_last_error = None;
+        account.quota_query_last_error = None;
+        account.quota_query_last_error_at = None;
+    }
+    account.credential_owner = owner;
+    apply_payload(account, payload);
+}
+
 pub fn upsert_account(payload: WorkbuddyOAuthCompletePayload) -> Result<WorkbuddyAccount, String> {
+    upsert_with_owner(payload, CredentialOwner::Imported)
+}
+
+pub(crate) fn upsert_with_owner(payload: WorkbuddyOAuthCompletePayload, owner: CredentialOwner) -> Result<WorkbuddyAccount, String> {
     validate_payload_identity(&payload)?;
     let _lock = WORKBUDDY_ACCOUNT_INDEX_LOCK
         .lock()
@@ -449,11 +460,15 @@ pub fn upsert_account(payload: WorkbuddyOAuthCompletePayload) -> Result<Workbudd
         .to_lowercase();
     let generated_id = format!("workbuddy_{:x}", md5::compute(identity_seed.as_bytes()));
 
+    let intl = workbuddy_oauth::is_intl_domain(payload.domain.as_deref());
     let account_id = index
         .accounts
         .iter()
         .filter_map(|item| load_account(&item.id))
         .find(|account| {
+            if workbuddy_oauth::is_intl_domain(account.domain.as_deref()) != intl {
+                return false;
+            }
             let existing_uid = normalize_identity(account.uid.as_deref());
             let existing_email = normalize_email_identity(Some(account.email.as_str()));
             account_matches_payload_identity(
@@ -464,13 +479,23 @@ pub fn upsert_account(payload: WorkbuddyOAuthCompletePayload) -> Result<Workbudd
             )
         })
         .map(|a| a.id)
-        .unwrap_or(generated_id);
+        .unwrap_or_else(|| {
+            if index.accounts.iter().any(|entry| entry.id == generated_id) {
+                format!("{}_{}", generated_id, if intl { "intl" } else { "cn" })
+            } else {
+                generated_id
+            }
+        });
 
     let existing = load_account(&account_id);
+    if existing.as_ref().is_some_and(|old| workbuddy_oauth::is_intl_domain(old.domain.as_deref()) != intl) {
+        return Err("WorkBuddy 区域不一致，已保留原账号".into());
+    }
     let tags = existing.as_ref().and_then(|a| a.tags.clone());
     let created_at = existing.as_ref().map(|a| a.created_at).unwrap_or(now);
 
     let mut account = existing.unwrap_or(WorkbuddyAccount {
+        credential_owner: owner,
         id: account_id.clone(),
         email: payload.email.clone(),
         uid: payload.uid.clone(),
@@ -507,7 +532,7 @@ pub fn upsert_account(payload: WorkbuddyOAuthCompletePayload) -> Result<Workbudd
         last_used: now,
     });
 
-    apply_payload(&mut account, payload);
+    accept_session(&mut account, payload, owner);
     account.id = account_id;
     account.created_at = created_at;
     account.last_used = now;
@@ -529,27 +554,27 @@ fn apply_refresh_result(
     diagnostics: &workbuddy_oauth::RefreshDiagnostics,
     refreshed_at: i64,
 ) {
-    let tags = account.tags.clone();
-    let created_at = account.created_at;
-    apply_payload(account, payload);
-    account.token_refresh_last_error = diagnostics.token_error.clone();
+    let was_paused = paused(account);
+    // Quota snapshots must never restore an old token, expiry or session status.
+    account.quota_raw = payload.quota_raw;
+    account.usage_raw = payload.usage_raw;
+    account.dosage_notify_code = payload.dosage_notify_code.or(account.dosage_notify_code.take());
+    account.dosage_notify_zh = payload.dosage_notify_zh.or(account.dosage_notify_zh.take());
+    account.dosage_notify_en = payload.dosage_notify_en.or(account.dosage_notify_en.take());
+    account.payment_type = payload.payment_type;
     if let Some(err) = &diagnostics.quota_error {
-        if is_login_required_error(err) {
-            account.status = Some(LOGIN_REQUIRED_STATUS.to_string());
-            account.status_reason = Some("WorkBuddy 登录已失效，请重新登录".to_string());
-        }
         account.quota_query_last_error = Some(err.clone());
         account.quota_query_last_error_at = Some(chrono::Utc::now().timestamp_millis());
     } else {
         account.quota_query_last_error = None;
         account.quota_query_last_error_at = None;
     }
-    account.tags = tags;
-    account.created_at = created_at;
     if diagnostics.quota_refreshed {
         account.usage_updated_at = Some(refreshed_at);
-        account.status = Some("normal".to_string());
-        account.status_reason = None;
+        if !was_paused {
+            account.status = Some("normal".to_string());
+            account.status_reason = None;
+        }
     }
     if diagnostics.token_refreshed {
         account.token_refreshed_at = Some(refreshed_at);
@@ -557,94 +582,25 @@ fn apply_refresh_result(
     account.last_used = refreshed_at;
 }
 
-async fn refresh_account_token_once(
+pub(crate) async fn refresh_account_detailed(
     account_id: &str,
 ) -> Result<(WorkbuddyAccount, workbuddy_oauth::RefreshDiagnostics), String> {
-    let started_at = Instant::now();
-    let original = {
-        let _guard = WORKBUDDY_ACCOUNT_INDEX_LOCK
-            .lock()
-            .map_err(|_| "获取 WorkBuddy 账号锁失败")?;
-        let account = load_account_checked(account_id)?;
-        workbuddy_store::prepare_refresh(
-            &resolve_account_file_path(account_id)?,
-            &account_value(&account)?,
-        )?;
-        account
-    };
-    let mut diagnostics = workbuddy_oauth::RefreshDiagnostics::default();
-    let for_quota = match workbuddy_oauth::refresh_credentials_for_account(&original).await {
-        Ok(rotated) => {
-            let _guard = WORKBUDDY_ACCOUNT_INDEX_LOCK
-                .lock()
-                .map_err(|_| "获取 WorkBuddy 账号锁失败")?;
-            let mut current = load_account_checked(account_id)
-                .map_err(|_| "刷新期间账号已删除或无法读取，未重新创建账号")?;
-            if !same_credentials(&original, &current)? {
-                return Err("刷新期间登录已更新，未用旧请求覆盖新登录".into());
-            }
-            // Preserve labels/check-ins changed during HTTP; commit tokens before ANY quota await.
-            current.access_token = rotated.access_token;
-            current.refresh_token = rotated.refresh_token;
-            current.expires_at = rotated.expires_at;
-            current.refresh_expires_at = rotated.refresh_expires_at;
-            current.domain = rotated.domain;
-            current.token_type = rotated.token_type;
-            current.auth_raw = rotated.auth_raw;
-            current.token_refreshed_at = rotated.token_refreshed_at;
-            current.token_refresh_last_error = None;
-            current.status = rotated.status;
-            current.status_reason = None;
-            save_account_file(&current).map_err(|_| {
-                "新凭证落盘未全部完成；恢复日志已尽量保留，已停止后续请求。请检查磁盘后重试"
-            })?;
-            diagnostics.token_refreshed = true;
-            current
-        }
-        Err(error) => {
-            diagnostics.token_error = Some(error);
-            original.clone()
-        }
-    };
-    let (payload, quota_diagnostics) =
-        workbuddy_oauth::quota_payload_for_account(&for_quota).await?;
-    diagnostics.quota_refreshed = quota_diagnostics.quota_refreshed;
-    diagnostics.quota_error = quota_diagnostics.quota_error;
-    let updated = {
-        let _guard = WORKBUDDY_ACCOUNT_INDEX_LOCK
-            .lock()
-            .map_err(|_| "获取 WorkBuddy 账号锁失败")?;
-        let mut latest = load_account_checked(account_id)?;
-        if !same_credentials(&for_quota, &latest)? {
+    let account = access(account_id, Trigger::Demand).await.map_err(|error| error.to_string())?;
+    WORKBUDDY_REFRESHES.run(generation(&account)?, move || async move {
+        let (payload, diagnostics) = workbuddy_oauth::quota_payload_for_account(&account).await?;
+        let _guard = WORKBUDDY_ACCOUNT_INDEX_LOCK.lock().map_err(|_| "获取 WorkBuddy 账号锁失败")?;
+        let mut latest = load_account_checked(&account.id)?;
+        if !same_credentials(&account, &latest)? || paused(&latest) {
             return Err("登录已更新，已丢弃旧额度查询结果".into());
         }
         apply_refresh_result(&mut latest, payload, &diagnostics, now_ts());
         workbuddy_store::save_runtime(
-            &resolve_account_file_path(account_id)?,
+            &resolve_account_file_path(&latest.id)?,
             &account_value(&latest)?,
             diagnostics.quota_refreshed,
         )?;
-        latest
-    };
-    logger::log_info(&format!(
-        "[WorkBuddy Refresh] id={}, elapsed={}ms, token_refreshed={}, quota_refreshed={}",
-        updated.id,
-        started_at.elapsed().as_millis(),
-        diagnostics.token_refreshed,
-        diagnostics.quota_refreshed
-    ));
-    Ok((updated, diagnostics))
-}
-
-pub(crate) async fn refresh_account_detailed(
-    account_id: &str,
-) -> Result<(WorkbuddyAccount, workbuddy_oauth::RefreshDiagnostics), String> {
-    let id = normalize_account_id(account_id)?;
-    WORKBUDDY_REFRESHES
-        .run(id.clone(), move || async move {
-            refresh_account_token_once(&id).await
-        })
-        .await?
+        Ok((latest, diagnostics))
+    }).await?
 }
 
 pub async fn refresh_account_token(account_id: &str) -> Result<WorkbuddyAccount, String> {
@@ -662,7 +618,8 @@ pub async fn refresh_all_tokens() -> Result<Vec<(String, Result<WorkbuddyAccount
     use tokio::sync::Semaphore;
 
     const MAX_CONCURRENT: usize = 5;
-    let accounts = list_accounts_checked()?;
+    let mut accounts = list_accounts_checked()?;
+    accounts.retain(|account| !paused(account));
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT));
     let tasks: Vec<_> = accounts
         .into_iter()
@@ -1554,19 +1511,40 @@ pub fn import_payload_from_local() -> Result<Option<WorkbuddyOAuthCompletePayloa
 }
 
 pub fn write_account_to_default_client(account: &WorkbuddyAccount) -> Result<(), String> {
+    // Read the live desktop pair before switching away. Never write a stale
+    // snapshot back when the requested account is already active.
+    if let Ok(Some(live)) = import_payload_from_local() {
+        let accounts = list_accounts_checked()?;
+        if let Some(active) = accounts.into_iter().find(|item| session::matches_desktop(item, &live)) {
+            let updated = session::follow_desktop(active)?;
+            if updated.id == account.id {
+                return Ok(());
+            }
+        }
+    }
+    let _guard = WORKBUDDY_ACCOUNT_INDEX_LOCK.lock().map_err(|_| "获取 WorkBuddy 账号锁失败")?;
     let auth_file = get_default_workbuddy_auth_file_path()
         .ok_or_else(|| "无法定位默认 WorkBuddy 登录信息路径".to_string())?;
     let had_native_auth = auth_file.exists();
     let marker_path = workbuddy_logout_marker_path(&auth_file);
-    if marker_path.exists() {
-        fs::remove_file(&marker_path).map_err(|e| format!("清理 WorkBuddy 登出标记失败: {}", e))?;
-    }
-
     let session = build_runtime_auth_session(account);
     let content =
         serde_json::to_string_pretty(&session).map_err(|e| format!("序列化登录信息失败: {}", e))?;
-    crate::modules::atomic_write::write_string_atomic(&auth_file, &content)
-        .map_err(|e| format!("写入 WorkBuddy 登录信息失败: {}", e))?;
+    if let Some(parent) = auth_file.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建 WorkBuddy 认证目录失败: {e}"))?;
+    }
+    session::hand_off(account)?;
+    if let Err(error) = crate::modules::atomic_write::write_private_string_atomic(&auth_file, &content) {
+        // On Windows permission tightening can fail after the atomic rename.
+        // Keep desktop ownership unless we can prove the new pair was not exposed.
+        if !auth_file.exists() {
+            save_account_file(account)?;
+        }
+        return Err(format!("写入 WorkBuddy 登录信息失败: {error}"));
+    }
+    if marker_path.exists() {
+        fs::remove_file(&marker_path).map_err(|e| format!("清理 WorkBuddy 登出标记失败: {}", e))?;
+    }
 
     let written = fs::read_to_string(&auth_file)
         .map_err(|e| format!("校验 WorkBuddy 登录信息失败: {}", e))?;
@@ -1606,12 +1584,6 @@ pub fn write_account_to_default_client(account: &WorkbuddyAccount) -> Result<(),
     }
 
     Ok(())
-}
-
-pub fn sync_account_to_default_client(account_id: &str) -> Result<(), String> {
-    let account =
-        load_account(account_id).ok_or_else(|| format!("WorkBuddy 账号不存在: {}", account_id))?;
-    write_account_to_default_client(&account)
 }
 
 pub(crate) fn verify_default_client_credentials(account: &WorkbuddyAccount) -> Result<(), String> {
@@ -1727,8 +1699,21 @@ pub fn sync_accounts_to_codebuddy_cn() -> Result<usize, String> {
         return Ok(0);
     }
 
+    let existing = codebuddy_cn_account::list_accounts_checked()?;
     let mut synced_count = 0;
     for wb_account in workbuddy_accounts {
+        if paused(&wb_account) || workbuddy_oauth::is_intl_domain(wb_account.domain.as_deref()) {
+            continue;
+        }
+        // Preserve independent CodeBuddy authorizations during a one-way sync.
+        if existing.iter().any(|entry| entry.refresh_token.is_some() && account_matches_payload_identity(
+            normalize_identity(entry.uid.as_deref()).as_ref(),
+            normalize_email_identity(Some(&entry.email)).as_ref(),
+            normalize_identity(wb_account.uid.as_deref()).as_ref(),
+            normalize_email_identity(Some(&wb_account.email)).as_ref(),
+        )) {
+            continue;
+        }
         // 将 WorkBuddy 账号转换为 CodeBuddy CN payload
         let payload = CodebuddyOAuthCompletePayload {
             email: wb_account.email.clone(),
@@ -1737,7 +1722,7 @@ pub fn sync_accounts_to_codebuddy_cn() -> Result<usize, String> {
             enterprise_id: wb_account.enterprise_id.clone(),
             enterprise_name: wb_account.enterprise_name.clone(),
             access_token: wb_account.access_token.clone(),
-            refresh_token: wb_account.refresh_token.clone(),
+            refresh_token: None, // CodeBuddy must not rotate a WorkBuddy session.
             token_type: wb_account.token_type.clone(),
             expires_at: wb_account.expires_at,
             domain: wb_account.domain.clone(),
@@ -1747,7 +1732,7 @@ pub fn sync_accounts_to_codebuddy_cn() -> Result<usize, String> {
             dosage_notify_en: wb_account.dosage_notify_en.clone(),
             payment_type: wb_account.payment_type.clone(),
             quota_raw: wb_account.quota_raw.clone(),
-            auth_raw: wb_account.auth_raw.clone(),
+            auth_raw: None,
             profile_raw: wb_account.profile_raw.clone(),
             usage_raw: wb_account.usage_raw.clone(),
             status: wb_account.status.clone(),
@@ -1849,10 +1834,17 @@ mod management_tests {
     }
 
     #[test]
-    fn invalid_request_403_is_not_proof_that_login_expired() {
-        assert!(!is_login_required_error("请求失败 (http=403): 请求不合法"));
-        assert!(is_login_required_error("请求失败 (http=401): Unauthorized"));
-        assert!(is_login_required_error("刷新失败 (code=401)"));
+    fn quota_errors_do_not_invalidate_login_or_restore_stale_credentials() {
+        for error in ["http=401", "http=403", "invalid_grant", "timeout"] {
+            let mut account = sample("uid-a");
+            let payload = payload_from_import_value(json!({"uid":"uid-a","access_token":"stale"})).unwrap();
+            apply_refresh_result(&mut account, payload, &workbuddy_oauth::RefreshDiagnostics {
+                quota_error: Some(error.into()), ..Default::default()
+            }, 999);
+            assert_eq!(account.access_token, "fixture-access-token");
+            assert!(!paused(&account));
+            assert_eq!(account.usage_updated_at, Some(5));
+        }
     }
 
     #[test]

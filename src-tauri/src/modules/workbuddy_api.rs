@@ -152,15 +152,23 @@ async fn serve_credentials(mut socket: TcpStream, bridge: CredentialBridge) -> R
             401,
             json!({"error": "credential bridge authentication failed"}),
         )
-    } else {
-        let payload = if let Some((provider, id)) = account_id.split_once('~') {
-            crate::modules::managed_provider_api::credential_payload(provider, id, target.ends_with("?refresh=1")).await
-        } else {
-            current_account(account_id, target.ends_with("?refresh=1")).await.map(|account| credential_payload(&account))
-        };
-        match payload {
+    } else if let Some((provider, id)) = account_id.split_once('~') {
+        match crate::modules::managed_provider_api::credential_payload(provider, id, target.ends_with("?refresh=1")).await {
             Ok(payload) => (200, payload),
             Err(_) => (401, json!({"error": "登录凭证不可用，请在 C.le 账号页刷新或重新登录"})),
+        }
+    } else {
+        let previous = header("x-cle-session-generation");
+        let trigger = if target.ends_with("?refresh=1") && !previous.is_empty() {
+            workbuddy_account::Trigger::Rejected(&previous)
+        } else {
+            workbuddy_account::Trigger::Demand
+        };
+        match workbuddy_account::access(account_id, trigger).await {
+            Ok(account) => (200, credential_payload(&account)?),
+            Err(workbuddy_account::AccessError::Login) => (401, json!({"error":"登录已失效"})),
+            Err(workbuddy_account::AccessError::External) => (409, json!({"error":"请更新外部登录"})),
+            Err(workbuddy_account::AccessError::Temporary(_)) => (503, json!({"error":"凭证暂不可用"})),
         }
     };
     write_bridge_response(&mut socket, status, &payload).await
@@ -176,37 +184,6 @@ async fn write_bridge_response(socket: &mut TcpStream, status: u16, payload: &Va
         .map_err(|e| e.to_string())?;
     socket.write_all(&body).await.map_err(|e| e.to_string())?;
     Ok(())
-}
-
-pub async fn current_account(id: &str, force_refresh: bool) -> Result<WorkbuddyAccount, String> {
-    let account = workbuddy_account::load_account(id).ok_or("WorkBuddy 账号已删除")?;
-    if force_refresh
-        || account
-            .expires_at
-            .is_some_and(|at| at <= chrono::Utc::now().timestamp() + 120)
-    {
-        let (fresh, diagnostics) = workbuddy_account::refresh_account_detailed(id).await?;
-        // A refresh error does not invalidate an access token that the quota
-        // endpoint has just accepted. An expired/rejected token still fails.
-        if let Some(error) = diagnostics.token_error {
-            if !diagnostics.quota_refreshed
-                || fresh.expires_at.is_some_and(|at| at <= chrono::Utc::now().timestamp()) {
-                return Err(error);
-            }
-        }
-        if fresh.access_token.trim().is_empty() {
-            return Err("WorkBuddy 缺少登录凭证".into());
-        }
-        if fresh.status.as_deref() == Some("login_required") {
-            return Err("WorkBuddy 登录已失效，原账号和凭证仍已保留，请重新授权".into());
-        }
-        return Ok(fresh);
-    }
-    if account.access_token.trim().is_empty() || account.status.as_deref() == Some("login_required")
-    {
-        return Err("WorkBuddy 登录已失效，请在账号页重新登录".into());
-    }
-    Ok(account)
 }
 
 pub fn credit_bucket(account: &WorkbuddyAccount) -> Option<MultiModelUsageBucket> {
@@ -513,13 +490,15 @@ pub async fn run_intl_daily_activity(account: &WorkbuddyAccount, proxy: &str) ->
     Ok(Some(result))
 }
 
-fn credential_payload(account: &WorkbuddyAccount) -> Value {
-    json!({"headers": headers(account), "baseUrl": chat_base(account)})
+fn credential_payload(account: &WorkbuddyAccount) -> Result<Value, String> {
+    Ok(json!({"headers": headers(account), "baseUrl": chat_base(account),
+              "generation": workbuddy_account::generation(account)?}))
 }
 
 /// Read account-authorized models, not a hard-coded list of other vendors' models.
 pub async fn fetch_models(id: &str, proxy: &str) -> Result<Vec<MultiModelDefinition>, String> {
-    let account = current_account(id, false).await?;
+    let account = workbuddy_account::access(id, workbuddy_account::Trigger::Demand)
+        .await.map_err(|error| error.to_string())?;
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20));

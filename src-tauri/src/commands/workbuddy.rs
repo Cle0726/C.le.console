@@ -4,7 +4,7 @@ use crate::modules::codebuddy_cn_oauth;
 use tauri::{AppHandle, Emitter};
 
 use crate::models::workbuddy::{
-    WorkbuddyAccount, WorkbuddyBatchRefreshItem, WorkbuddyBatchRefreshResult,
+    CredentialOwner, WorkbuddyAccount, WorkbuddyBatchRefreshItem, WorkbuddyBatchRefreshResult,
     WorkbuddyOAuthStartResponse,
 };
 use crate::modules::{logger, workbuddy_account, workbuddy_oauth};
@@ -60,7 +60,7 @@ pub async fn import_workbuddy_from_local(app: AppHandle) -> Result<Vec<Workbuddy
         None => return Err("未在本机 WorkBuddy 客户端中找到登录信息".to_string()),
     };
 
-    match workbuddy_oauth::build_payload_from_token(&local_payload.access_token).await {
+    match workbuddy_oauth::build_payload_from_token(&local_payload.access_token, local_payload.domain.as_deref()).await {
         Ok(mut payload) => {
             if payload.uid.is_none() {
                 payload.uid = local_payload.uid.clone();
@@ -99,7 +99,7 @@ pub async fn import_workbuddy_from_local(app: AppHandle) -> Result<Vec<Workbuddy
         }
     }
 
-    let mut account = workbuddy_account::upsert_account(local_payload.clone())?;
+    let mut account = workbuddy_account::upsert_with_owner(local_payload, CredentialOwner::Desktop)?;
 
     for existing in workbuddy_account::list_accounts() {
         if existing.id == account.id {
@@ -125,7 +125,9 @@ pub async fn import_workbuddy_from_local(app: AppHandle) -> Result<Vec<Workbuddy
         }
     }
 
-    account = refresh_workbuddy_account_after_login(account).await;
+    if account.usage_raw.is_none() {
+        account = refresh_workbuddy_account_after_login(account).await;
+    }
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(vec![account])
 }
@@ -242,14 +244,9 @@ pub async fn workbuddy_oauth_login_complete(
     app: AppHandle,
     login_id: String,
 ) -> Result<WorkbuddyAccount, String> {
-    logger::log_info(&format!(
-        "WorkBuddy OAuth complete 命令触发：login_id={}",
-        login_id
-    ));
-
     let result: Result<WorkbuddyAccount, String> = async {
         let payload = workbuddy_oauth::complete_login(&login_id).await?;
-        let mut account = workbuddy_account::upsert_account(payload)?;
+        let mut account = workbuddy_account::upsert_with_owner(payload, CredentialOwner::Console)?;
         account = refresh_workbuddy_account_after_login(account).await;
         Ok(account)
     }
@@ -257,8 +254,7 @@ pub async fn workbuddy_oauth_login_complete(
 
     if let Err(err) = workbuddy_oauth::clear_pending_oauth_login(&login_id) {
         logger::log_warn(&format!(
-            "[WorkBuddy OAuth] 清理待处理登录状态失败：login_id={}, error={}",
-            login_id, err
+            "[WorkBuddy OAuth] 清理待处理登录状态失败：{}", err
         ));
     }
 
@@ -280,10 +276,6 @@ pub async fn workbuddy_oauth_login_complete(
 
 #[tauri::command]
 pub fn workbuddy_oauth_login_cancel(login_id: Option<String>) -> Result<(), String> {
-    logger::log_info(&format!(
-        "WorkBuddy OAuth cancel 命令触发：login_id={}",
-        login_id.as_deref().unwrap_or("<none>")
-    ));
     workbuddy_oauth::cancel_login(login_id.as_deref())
 }
 
@@ -292,7 +284,7 @@ pub async fn add_workbuddy_account_with_token(
     app: AppHandle,
     access_token: String,
 ) -> Result<WorkbuddyAccount, String> {
-    let payload = workbuddy_oauth::build_payload_from_token(&access_token).await?;
+    let payload = workbuddy_oauth::build_payload_from_token(&access_token, None).await?;
     let account = workbuddy_account::upsert_account(payload)?;
     let _ = crate::modules::tray::update_tray_menu(&app);
     Ok(account)
@@ -412,8 +404,8 @@ pub async fn sync_workbuddy_to_codebuddy_cn(app: AppHandle) -> Result<i32, Strin
 pub async fn get_checkin_status_workbuddy(
     account_id: String,
 ) -> Result<crate::modules::codebuddy_cn_oauth::CheckinStatusResponse, String> {
-    let account = workbuddy_account::load_account(&account_id)
-        .ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    let account = workbuddy_account::access(&account_id, workbuddy_account::Trigger::Demand)
+        .await.map_err(|error| error.to_string())?;
 
     codebuddy_cn_oauth::get_checkin_status(
         &account.access_token,
@@ -437,8 +429,8 @@ pub async fn checkin_workbuddy(
         account_id
     ));
 
-    let account = workbuddy_account::load_account(&account_id)
-        .ok_or_else(|| format!("账号不存在: {}", account_id))?;
+    let account = workbuddy_account::access(&account_id, workbuddy_account::Trigger::Demand)
+        .await.map_err(|error| error.to_string())?;
     let intl_activity = crate::modules::workbuddy_auto_checkin::keep_intl_active(&account, &account.email).await;
 
     let mut response = codebuddy_cn_oauth::perform_checkin(

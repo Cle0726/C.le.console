@@ -173,8 +173,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CLE_BUILD_UNIVERSAL_SIDECAR");
     build_cle_cliproxy_sidecar();
 
+    // build.rs runs on the host, but Swift is only linked into macOS targets.
     #[cfg(target_os = "macos")]
-    {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         SwiftLinker::new("12.0")
             .with_package("MacosNativeMenuSwift", "native/macos-native-menu")
             .link();

@@ -1,7 +1,19 @@
 use serde::{Deserialize, Serialize};
 
+/// Only an OAuth flow completed here grants the console permission to rotate.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialOwner {
+    Console,
+    Desktop,
+    #[default]
+    Imported,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkbuddyAccount {
+    #[serde(default)]
+    pub credential_owner: CredentialOwner,
     pub id: String,
     pub email: String,
     #[serde(skip_serializing_if = "Option::is_none")]

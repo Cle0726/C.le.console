@@ -702,7 +702,8 @@ mod tests {
         let path = fixture.path();
         save(&path, &claude("before-crash")).unwrap();
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "credential_store::tests::abrupt_process_exit_after_journal_commit_preserves_rotated_pair", "--nocapture"])
+            // The full module path differs between the desktop and standalone test harnesses.
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
             .env(ENV, &fixture.0).status().unwrap();
         assert_eq!(status.code(), Some(77));
         assert_eq!(
