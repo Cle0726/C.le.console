@@ -2,6 +2,18 @@
 
 本文件记录 C.le.控制台的重要功能变化。正式发布版本使用语义化版本号；尚未生成安装包的源码更新归入“未发布”。
 
+## 1.1.65
+
+- **修复 Windows 更新安装提示 `cle-cliproxy.exe` 无法写入的问题**：
+  - 更新前通过 `on_before_exit` 主动关闭后台服务，并为全部 Windows sidecar 绑定 Win32 Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），主程序异常退出或被安装器终止时由系统内核自动回收子进程。
+  - NSIS 预安装与预卸载钩子新增同用户、同会话、按 NTFS 文件身份（`os.SameFile`）精准匹配的清理程序，支持中文用户名路径与 8.3 短路径，不会误关其他目录中的同名代理；写入前校验独占可写权限，点击重试时会再次清理。
+  - 发布流程已接入真实 Windows 虚拟机端到端验证：从公开 `1.1.64` 启动真实代理并复现文件锁后，分别验证直接安装与被动自动更新。
+- **彻底对齐 WorkBuddy 5.13.2 官方协议（解决国内版登录秒掉 / `12153 refresh token revoked`）**：
+  - 国内版对话与模型目录切至官方桌面端域名 `https://www.workbuddy.cn`（`X-Domain: www.workbuddy.cn`、`X-Product: SaaS`），不再使用会触发风控吊销的 `copilot.tencent.com` 与非官方 `User-Agent`。
+  - 登录、令牌刷新与对话全链路补齐官方 5.13.x 身份头、会话头、OTel trace 头、国内版请求体字段归一化，以及 Windows 本机 WorkBuddy 的 Turing `X-Device-Token` 采集（无本机客户端时按官方语义发送 `X-Device-Token-Error: TURING_UNAVAILABLE`）。
+  - 保护 WorkBuddy 与 CodeBuddy CN 刷新令牌家族：后台保活自动跳过与本地桌面端或 CodeBuddy CN 共用 `refresh_token` 的账号，双向同步不再复制 `refresh_token` 或覆盖独立控制台授权。
+  - 已被上游吊销的旧账号仍需在升级后重新授权一次。
+
 ## 1.1.64
 
 - 修复 WorkBuddy 网页授权完成后弹窗再次发起登录、旧列表晚到导致账号重新显示“需重新登录”的问题。保存后会从账号列表重新读取并确认登录状态。
