@@ -12,6 +12,17 @@ if (!fs.existsSync(mihomo)) {
   console.error('Missing bundled Mihomo. Run: python scripts/prepare-mihomo.py');
   process.exit(1);
 }
+const helper = spawnSync('go', [
+  'build', '-buildvcs=false', '-trimpath', '-ldflags', '-s -w',
+  '-o', 'bin/installer-cleanup.exe', './cmd/installer-cleanup',
+], {
+  cwd: path.join(repoRoot, 'sidecars', 'cle-cliproxy'),
+  env: { ...process.env, GOOS: 'windows', GOARCH: 'amd64', CGO_ENABLED: '0' },
+  stdio: 'inherit',
+});
+if (helper.error) throw helper.error;
+if (helper.status !== 0) process.exit(helper.status ?? 1);
+
 const targetExe = path.join(repoRoot, 'target', 'debug', 'cle_console.exe');
 const escapedTarget = targetExe.replace(/'/g, "''").toLowerCase();
 

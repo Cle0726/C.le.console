@@ -1,0 +1,28 @@
+name: Windows installer regression
+on:
+  push:
+    branches: ['fix/desktop-installer-*']
+permissions:
+  contents: read
+jobs:
+  locked-proxy:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: sidecars/cle-cliproxy/go.mod
+          cache-dependency-path: sidecars/cle-cliproxy/go.sum
+      - name: Build installer preflight
+        working-directory: sidecars/cle-cliproxy
+        run: go build -trimpath -o bin/installer-cleanup.exe ./cmd/installer-cleanup
+      - name: Compile NSIS probe
+        run: |
+          $compiler = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $compiler)) { choco install nsis -y --no-progress }
+          & $compiler scripts/test-windows-preflight.nsi
+      - name: Reproduce and resolve locked proxy
+        env:
+          CLE_RUNNER_ENV: ${{ runner.environment }}
+        run: ./scripts/test-windows-upgrade.ps1 -Installer scripts/preflight.exe -Probe

@@ -1,5 +1,10 @@
 {
   "bundle": {
+    "windows": {
+      "nsis": {
+        "installerHooks": "windows/installer-hooks.nsh"
+      }
+    },
     "externalBin": [
       "../sidecars/cle-cliproxy/bin/cle-cliproxy",
       "../sidecars/cockpit-cliproxy/bin/cockpit-cliproxy",

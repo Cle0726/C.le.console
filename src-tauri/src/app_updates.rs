@@ -87,6 +87,16 @@ pub async fn install_app_update(
     if let Some(proxy) = crate::modules::subscription_proxy::enabled_local_proxy() {
         builder = builder.proxy(proxy.parse().map_err(|_| "更新代理地址无效")?);
     }
+    // On Windows the updater exits the process directly, bypassing RunEvent::Exit.
+    // on_before_exit replaces the plugin callback, so keep Tauri's cleanup too.
+    #[cfg(windows)]
+    {
+        let handle = app.clone();
+        builder = builder.on_before_exit(move || {
+            crate::modules::app_lifecycle::shutdown_for_exit();
+            handle.cleanup_before_exit();
+        });
+    }
     let updater = builder
         .build()
         .map_err(|error| format!("初始化更新器失败: {error}"))?;
