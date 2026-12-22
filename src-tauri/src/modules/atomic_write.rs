@@ -195,28 +195,52 @@ pub fn restrict_to_current_user(path: &Path, directory: bool) -> Result<(), Stri
 /// Sensitive user-selected exports: private from creation, no extra plaintext .bak.
 pub fn write_private_string_atomic(path: &Path, content: &str) -> Result<(), String> {
     let parent = path.parent().filter(|dir| dir.is_dir()).ok_or("备份目录不存在")?;
-    let temp = build_temp_file_path(parent, path, "private");
+    // Keep the temporary name independent of the (potentially long) account filename.
+    let temp = parent.join(format!(".cle-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&temp).map_err(|_| "无法创建私密备份文件")?;
     let result = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)] {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp).map_err(|_| "无法创建私密备份文件")?;
+        let mut file = file;
+        #[cfg(windows)]
+        restrict_to_current_user(&temp, false)?;
         file.write_all(content.as_bytes()).map_err(|_| "备份写入失败，原文件未替换")?;
         file.sync_all().map_err(|_| "备份同步失败，原文件未替换")?;
         drop(file);
         #[cfg(not(windows))]
         fs::rename(&temp, path).map_err(|_| "备份替换失败，原文件保留")?;
-        #[cfg(windows)] {
+        #[cfg(windows)]
+        {
             use std::os::windows::ffi::OsStrExt;
-            use windows::{core::PCWSTR, Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH}};
-            let source: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let target: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(target.as_ptr()), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) }
-                .map_err(|_| "备份替换失败，原文件保留")?;
-            restrict_to_current_user(path, false)?;
+            use windows::{
+                core::PCWSTR,
+                Win32::Storage::FileSystem::{
+                    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                },
+            };
+            // Rust opens long paths directly, but a raw Win32 move needs the
+            // extended path prefix. The destination may not exist yet.
+            let directory = fs::canonicalize(parent)
+                .map_err(|e| format!("无法定位备份目录: {e}"))?;
+            let wide = |p: &Path| -> Result<Vec<u16>, String> {
+                let name = p.file_name().ok_or("无效的备份文件名")?;
+                Ok(directory.join(name).as_os_str().encode_wide().chain(Some(0)).collect())
+            };
+            let source = wide(&temp)?;
+            let target = wide(path)?;
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(source.as_ptr()),
+                    PCWSTR(target.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(|e| format!("备份替换失败，原文件保留: {e}"))?;
         }
         Ok(())
     })();

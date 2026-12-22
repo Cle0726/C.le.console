@@ -530,6 +530,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "broken original");
     }
     #[test]
+    fn long_workbuddy_history_paths_support_private_replacement() {
+        let fixture = Fixture::new();
+        let directory = fixture.0.join("workbuddy_accounts").join(".state")
+            .join(format!("workbuddy_{}", "a".repeat(32))).join("history");
+        let path = directory.join(format!("{}.json", "b".repeat(184)));
+        assert!(path.as_os_str().len() > 260);
+        durable_write(&path, &json!({"version": 1})).unwrap();
+        durable_write(&path, &json!({"version": 2})).unwrap();
+        assert_eq!(read_json(&path).unwrap()["version"], 2);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+    }
+
+    #[test]
     fn history_is_bounded_and_private_from_creation() {
         let fixture = Fixture::new();
         let path = fixture.path();
