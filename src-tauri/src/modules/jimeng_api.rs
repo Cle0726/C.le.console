@@ -1340,6 +1340,7 @@ async fn start_runtime_locked(config: &JimengApiConfig) -> Result<(), String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("启动即梦 API sidecar 失败: {error}"))?;
+    crate::modules::windows_job::assign_child_pid(child.id());
     write_string_atomic(&root.join("sidecar.pid"), &child.id().to_string())?;
     let startup_deadline = Instant::now() + Duration::from_secs(18);
     loop {

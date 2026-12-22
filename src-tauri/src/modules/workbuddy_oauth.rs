@@ -63,13 +63,8 @@ fn generate_login_id() -> String {
 
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
-        // Buddy rejects otherwise valid requests without a product User-Agent (code 10085).
-        .user_agent(concat!(
-            "WorkBuddy/",
-            env!("CARGO_PKG_VERSION"),
-            " C.le.console/",
-            env!("CARGO_PKG_VERSION")
-        ))
+        // Match official WorkBuddy 5.13.x desktop UA; never expose third-party client names.
+        .user_agent(crate::modules::workbuddy_client::desktop_user_agent())
         .timeout(std::time::Duration::from_secs(30))
 }
 
@@ -246,8 +241,21 @@ async fn start_login_with_platform(intl: bool) -> Result<WorkbuddyOAuthStartResp
 
     logger::log_info(&format!("[WorkBuddy OAuth] 请求 auth/state: {}", url));
 
-    let resp = client
-        .post(&url)
+    let device_token = if intl {
+        None
+    } else {
+        crate::modules::workbuddy_client::current_device_token().await
+    };
+    let mut req = client.post(&url);
+    for (name, value) in crate::modules::workbuddy_client::login_headers(
+        intl,
+        false,
+        domain,
+        device_token.as_deref(),
+    ) {
+        req = req.header(name, value);
+    }
+    let resp = req
         .json(&json!({}))
         .send()
         .await
@@ -359,7 +367,22 @@ pub async fn complete_login(login_id: &str) -> Result<WorkbuddyOAuthCompletePayl
             state_info.state
         );
 
-        match client.get(&url).send().await {
+        let device_token = if state_info.intl {
+            None
+        } else {
+            crate::modules::workbuddy_client::current_device_token().await
+        };
+        let mut poll_req = client.get(&url);
+        for (name, value) in crate::modules::workbuddy_client::login_headers(
+            state_info.intl,
+            false,
+            state_info.intl.then_some(WORKBUDDY_INTL_DOMAIN),
+            device_token.as_deref(),
+        ) {
+            poll_req = poll_req.header(name, value);
+        }
+
+        match poll_req.send().await {
             Ok(resp) => {
                 if let Ok(body) = resp.json::<Value>().await {
                     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -516,13 +539,22 @@ async fn fetch_account_info(
         api_endpoint(domain), WORKBUDDY_API_PREFIX, state
     );
 
-    let mut req = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {}", access_token));
-
-    if let Some(d) = domain {
-        req = req.header("X-Domain", d);
+    let intl = is_intl_domain(domain);
+    let device_token = if intl {
+        None
+    } else {
+        crate::modules::workbuddy_client::current_device_token().await
+    };
+    let mut req = client.get(&url);
+    for (name, value) in crate::modules::workbuddy_client::login_headers(
+        intl,
+        true,
+        domain,
+        device_token.as_deref(),
+    ) {
+        req = req.header(name, value);
     }
+    req = req.header("Authorization", format!("Bearer {}", access_token));
 
     let resp = req
         .send()
@@ -582,22 +614,40 @@ pub async fn refresh_token(
     refresh_token: &str,
     domain: Option<&str>,
 ) -> Result<Value, String> {
+    refresh_token_with_context(access_token, refresh_token, None, None, domain).await
+}
+
+pub async fn refresh_token_with_context(
+    access_token: &str,
+    refresh_token: &str,
+    uid: Option<&str>,
+    enterprise_id: Option<&str>,
+    domain: Option<&str>,
+) -> Result<Value, String> {
     let client = build_client()?;
     let url = format!(
         "{}{}/auth/token/refresh",
         api_endpoint(domain), WORKBUDDY_API_PREFIX
     );
 
-    let mut req = client
-        .post(&url)
-        .header("Authorization", format!("Bearer {}", access_token))
-        .header("X-Refresh-Token", refresh_token)
-        .header("X-Auth-Refresh-Source", auth_platform(domain))
-        .json(&json!({}));
-
-    if let Some(d) = domain {
-        req = req.header("X-Domain", d);
+    let intl = is_intl_domain(domain);
+    let device_token = if intl {
+        None
+    } else {
+        crate::modules::workbuddy_client::current_device_token().await
+    };
+    let mut req = client.post(&url);
+    for (name, value) in crate::modules::workbuddy_client::refresh_headers(
+        access_token,
+        refresh_token,
+        uid,
+        enterprise_id,
+        domain,
+        device_token.as_deref(),
+    ) {
+        req = req.header(name, value);
     }
+    req = req.json(&json!({}));
 
     let resp = req
         .send()
@@ -815,7 +865,14 @@ pub(crate) async fn refresh_credentials_for_account(
         .as_deref()
         .filter(|token| !token.trim().is_empty())
         .ok_or("未保存 refresh token，无法刷新凭证；仍可尝试查询额度")?;
-    let data = refresh_token(&account.access_token, refresh, account.domain.as_deref()).await?;
+    let data = refresh_token_with_context(
+        &account.access_token,
+        refresh,
+        account.uid.as_deref(),
+        account.enterprise_id.as_deref(),
+        account.domain.as_deref(),
+    )
+    .await?;
     rotated_account(account, &data, now_timestamp())
 }
 
@@ -1310,7 +1367,8 @@ mod management_tests {
         read_api_response(response, "本地测试").await.unwrap();
         let agent = worker.join().unwrap();
         assert!(agent.starts_with("WorkBuddy/"));
-        assert!(agent.contains("C.le.console/"));
+        assert!(agent.contains(" CLI/"));
+        assert!(!agent.contains("C.le"));
     }
 
     #[tokio::test]

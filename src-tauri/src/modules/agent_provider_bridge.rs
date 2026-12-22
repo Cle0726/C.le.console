@@ -95,6 +95,7 @@ async fn ensure() -> Result<Connection, String> {
         .env_remove("AGENT2API_ADMIN_PASSWORD_HASH").env_remove("AGENT2API_ADMIN_USER")
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         .map_err(|_| "个人自用扩展组件无法启动")?;
+    crate::modules::windows_job::assign_child_pid(child.id());
     let probe = reqwest::Client::builder().no_proxy().timeout(Duration::from_millis(500)).build().map_err(|_| "探测初始化失败")?;
     for _ in 0..40 {
         if let Some(status) = child.try_wait().map_err(|_| "扩展进程状态读取失败")? { return Err(format!("扩展组件启动退出：{status}")); }

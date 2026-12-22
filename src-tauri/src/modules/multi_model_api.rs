@@ -1810,6 +1810,9 @@ async fn start_claude_web_helper(launch: &ClaudeWebLaunch) -> Result<Child, Stri
     let mut child = command
         .spawn()
         .map_err(|error| format!("Failed to start Claude Web helper: {error}"))?;
+    if let Some(pid) = child.id() {
+        crate::modules::windows_job::assign_child_pid(pid);
+    }
     if let Some(stderr) = child.stderr.take() {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
@@ -1915,6 +1918,9 @@ async fn start_claude_cli_helper(launch: &ClaudeCliLaunch, tools: &ClaudeCliTool
     #[cfg(target_os = "windows")]
     command.creation_flags(0x08000000);
     let mut child = command.spawn().map_err(|error| format!("无法启动 Claude CLI 订阅通道: {error}"))?;
+    if let Some(pid) = child.id() {
+        crate::modules::windows_job::assign_child_pid(pid);
+    }
     let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(1)).build()
         .map_err(|error| error.to_string())?;
     for _ in 0..100 {
@@ -2354,7 +2360,12 @@ async fn start_runtime(config: &MultiModelApiConfig, adopt_existing: bool) -> Re
     #[cfg(target_os = "windows")]
     command.creation_flags(0x08000000);
     let mut child = match command.spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            if let Some(pid) = child.id() {
+                crate::modules::windows_job::assign_child_pid(pid);
+            }
+            child
+        }
         Err(error) => {
             for mut helper in helper_children {
                 let _ = helper.kill().await;

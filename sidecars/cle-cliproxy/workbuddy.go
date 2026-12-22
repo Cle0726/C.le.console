@@ -142,7 +142,7 @@ func (t *workbuddyRoundTripper) RoundTrip(original *http.Request) (*http.Respons
 		return nil, err
 	}
 	_ = original.Body.Close()
-	body, streaming, err := prepareWorkbuddyBody(raw)
+	rawBody, streaming, err := prepareWorkbuddyBody(raw)
 	if err != nil {
 		return workbuddyErrorResponse(original, http.StatusBadRequest, err.Error()), nil
 	}
@@ -160,6 +160,17 @@ attempts:
 			return workbuddyErrorResponse(original, status, err.Error()), nil
 		}
 		previous = credential.Generation
+		// The base URL comes from C.le's managed account, never from API clients.
+		base, err := url.Parse(credential.BaseURL)
+		if err != nil || base.Scheme != "https" || !(base.Host == "www.workbuddy.cn" || base.Host == "copilot.tencent.com" || base.Host == "www.workbuddy.ai") {
+			return nil, fmt.Errorf("invalid WorkBuddy upstream")
+		}
+		body := rawBody
+		if base.Host == "www.workbuddy.cn" {
+			if aligned, alignErr := alignWorkbuddyDomesticBody(rawBody); alignErr == nil {
+				body = aligned
+			}
+		}
 		request := original.Clone(original.Context())
 		request.Header = make(http.Header)
 		for name, value := range credential.Headers {
@@ -170,11 +181,6 @@ attempts:
 		request.Body = io.NopCloser(bytes.NewReader(body))
 		request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
 		request.ContentLength = int64(len(body))
-		// The base URL comes from C.le's managed account, never from API clients.
-		base, err := url.Parse(credential.BaseURL)
-		if err != nil || base.Scheme != "https" || !(base.Host == "copilot.tencent.com" || base.Host == "www.workbuddy.ai") {
-			return nil, fmt.Errorf("invalid WorkBuddy upstream")
-		}
 		request.URL.Scheme, request.URL.Host, request.Host = base.Scheme, base.Host, base.Host
 		setWorkbuddyRegionHeaders(request.Header, base.Host)
 		response, err := t.base.RoundTrip(request)
@@ -329,11 +335,37 @@ func (r *workbuddyValidatedReader) Read(dst []byte) (int, error) {
 	return n, nil
 }
 
-// setWorkbuddyRegionHeaders adds what the WorkBuddy 国际版 (www.workbuddy.ai) gateway checks on top of
-// the shared credential headers. Measured 2026-11-16: without the full conversation-ID set it answers
-// 400 code 11128 "request illegal" (channel verification); any one of them alone is not enough.
-// 国内版 (copilot.tencent.com) requests are left exactly as before.
+// setWorkbuddyRegionHeaders aligns per-request conversation and trace headers
+// with the official desktop client for both www.workbuddy.cn (5.13.2) and
+// www.workbuddy.ai (international).
 func setWorkbuddyRegionHeaders(header http.Header, host string) {
+	if host == "www.workbuddy.cn" {
+		convID := header.Get("X-Conversation-ID")
+		if convID == "" {
+			convID = uuid.NewString()
+		}
+		msgID := strings.ReplaceAll(uuid.NewString(), "-", "")
+		header.Set("X-Conversation-ID", convID)
+		header.Set("X-Conversation-Request-ID", convID)
+		header.Set("X-Root-Request-ID", convID)
+		header.Set("X-Conversation-Message-ID", msgID)
+		header.Set("X-Request-ID", msgID)
+		if header.Get("Accept") == "" {
+			header.Set("Accept", "text/event-stream")
+		}
+		if header.Get("Accept-Encoding") == "" {
+			header.Set("Accept-Encoding", "identity")
+		}
+		traceID := strings.ReplaceAll(uuid.NewString(), "-", "")
+		spanID := strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		header.Set("traceparent", fmt.Sprintf("00-%s-%s-01", traceID, spanID))
+		header.Set("b3", fmt.Sprintf("%s-%s-1", traceID, spanID))
+		header.Set("X-B3-TraceId", traceID)
+		header.Set("X-B3-SpanId", spanID)
+		header.Set("X-B3-Sampled", "1")
+		header.Set("X-Trace-ID", traceID)
+		return
+	}
 	if host != "www.workbuddy.ai" {
 		return
 	}
@@ -346,6 +378,71 @@ func setWorkbuddyRegionHeaders(header http.Header, host string) {
 	if header.Get("Referer") == "" {
 		header.Set("Referer", "https://www.workbuddy.ai/")
 	}
+}
+
+const workbuddyDomesticHarnessVersion = "2.185.0"
+
+// alignWorkbuddyDomesticBody fills official WorkBuddy 5.13.2 domestic request fields
+// and normalizes third-party thinking parameters so requests match the desktop shape.
+func alignWorkbuddyDomesticBody(raw []byte) ([]byte, error) {
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil || body == nil {
+		return raw, err
+	}
+	model := strings.ToLower(fmt.Sprint(body["model"]))
+	if maxTokens, ok := body["max_tokens"].(float64); ok && maxTokens == 0 {
+		delete(body, "max_tokens")
+	}
+	if _, exists := body["temperature"]; !exists {
+		if strings.HasPrefix(model, "hy4") {
+			body["temperature"] = 0.9
+		} else if strings.Contains(model, "deepseek") {
+			body["temperature"] = 1.0
+		}
+	}
+	if thinking, exists := body["thinking"]; exists {
+		if obj, ok := thinking.(map[string]any); ok && obj["type"] == "disabled" {
+			body["reasoning_effort"] = "none"
+		}
+		delete(body, "thinking")
+	}
+	if enabled, exists := body["enable_thinking"]; exists {
+		if flag, ok := enabled.(bool); ok && !flag {
+			body["reasoning_effort"] = "none"
+		}
+		delete(body, "enable_thinking")
+	}
+	delete(body, "chat_template_kwargs")
+	delete(body, "reasoning")
+	if effort, ok := body["reasoning_effort"].(string); ok && effort == "max" {
+		body["reasoning_effort"] = "high"
+	}
+	if _, exists := body["verbosity"]; !exists {
+		body["verbosity"] = "high"
+	}
+	if _, exists := body["cache_retention"]; !exists {
+		body["cache_retention"] = "long"
+	}
+	if effort, ok := body["reasoning_effort"].(string); ok && effort != "" && effort != "none" {
+		if _, exists := body["reasoning_summary"]; !exists {
+			body["reasoning_summary"] = "auto"
+		}
+	}
+	if _, exists := body["extra_vars"]; !exists {
+		metaBytes, _ := json.Marshal(map[string]any{
+			"schemaVersion":   1,
+			"harnessVersion":  workbuddyDomesticHarnessVersion,
+			"stepIndex":       0,
+			"contextWindowId": uuid.NewString(),
+			"agent":           map[string]any{"depth": 0},
+		})
+		body["extra_vars"] = map[string]any{
+			"harnessMetadata": string(metaBytes),
+			"initiator":       "user",
+			"interactionType": "prompt",
+		}
+	}
+	return json.Marshal(body)
 }
 
 func prepareWorkbuddyBody(raw []byte) ([]byte, bool, error) {

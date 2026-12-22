@@ -165,7 +165,7 @@ async fn serve_credentials(mut socket: TcpStream, bridge: CredentialBridge) -> R
             workbuddy_account::Trigger::Demand
         };
         match workbuddy_account::access(account_id, trigger).await {
-            Ok(account) => (200, credential_payload(&account)?),
+            Ok(account) => (200, credential_payload(&account).await?),
             Err(workbuddy_account::AccessError::Login) => (401, json!({"error":"登录已失效"})),
             Err(workbuddy_account::AccessError::External) => (409, json!({"error":"请更新外部登录"})),
             Err(workbuddy_account::AccessError::Temporary(_)) => (503, json!({"error":"凭证暂不可用"})),
@@ -251,80 +251,24 @@ pub fn credit_bucket(account: &WorkbuddyAccount) -> Option<MultiModelUsageBucket
 
 pub fn chat_base(account: &WorkbuddyAccount) -> &'static str {
     if crate::modules::workbuddy_oauth::is_intl_domain(account.domain.as_deref()) {
-        "https://www.workbuddy.ai"
+        crate::modules::workbuddy_client::INTL_CHAT_ENDPOINT
     } else {
-        "https://copilot.tencent.com"
+        crate::modules::workbuddy_client::CN_CHAT_ENDPOINT
     }
 }
-
-fn app_version() -> &'static str {
-    static VERSION: OnceLock<String> = OnceLock::new();
-    VERSION
-        .get_or_init(|| {
-            #[cfg(target_os = "macos")]
-            if let Ok(output) = std::process::Command::new("/usr/libexec/PlistBuddy")
-                .args([
-                    "-c",
-                    "Print :CFBundleShortVersionString",
-                    "/Applications/WorkBuddy.app/Contents/Info.plist",
-                ])
-                .output()
-            {
-                let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if output.status.success() && !version.is_empty() {
-                    return version;
-                }
-            }
-            "5.5.6".to_string()
-        })
-        .as_str()
-}
-
-/// 国际版客户端身份（与 agent2api 的 EDITION_INTL 一致）。
-const INTL_PRODUCT: &str = "WorkBuddy AI";
-const INTL_CLIENT_VERSION: &str = "5.5.2";
 
 pub fn headers(account: &WorkbuddyAccount) -> BTreeMap<String, String> {
+    crate::modules::workbuddy_client::chat_headers(account, None)
+}
+
+async fn headers_with_device_token(account: &WorkbuddyAccount) -> BTreeMap<String, String> {
     let intl = crate::modules::workbuddy_oauth::is_intl_domain(account.domain.as_deref());
-    let version = if intl { INTL_CLIENT_VERSION } else { app_version() };
-    let product = if intl { INTL_PRODUCT } else { "WorkBuddy" };
-    let base = chat_base(account);
-    let mut headers = BTreeMap::from([
-        (
-            "Authorization".into(),
-            format!("Bearer {}", account.access_token),
-        ),
-        (
-            "User-Agent".into(),
-            format!("WorkBuddy/{version} {product}/{version} CLI/2.137.1"),
-        ),
-        ("X-IDE-Name".into(), product.into()),
-        ("X-IDE-Type".into(), "WorkBuddy".into()),
-        ("X-IDE-Version".into(), version.into()),
-        ("X-Product".into(), product.into()),
-        ("X-Agent-Purpose".into(), "conversation".into()),
-        (
-            "X-Domain".into(),
-            base.trim_start_matches("https://").into(),
-        ),
-        ("X-User-Id".into(), account.uid.clone().unwrap_or_default()),
-        ("X-CodeBuddy-Request".into(), "1".into()),
-        (
-            "Origin".into(),
-            if base.ends_with(".ai") {
-                base
-            } else {
-                "https://www.codebuddy.cn"
-            }
-            .into(),
-        ),
-        ("Accept".into(), "application/json, text/plain, */*".into()),
-    ]);
-    if let Some(enterprise) = account.enterprise_id.as_ref().filter(|id| !id.is_empty()) {
-        headers.insert("X-Enterprise-Id".into(), enterprise.clone());
-        headers.insert("X-Tenant-Id".into(), enterprise.clone());
-    }
-    headers
+    let device_token = if intl {
+        None
+    } else {
+        crate::modules::workbuddy_client::current_device_token().await
+    };
+    crate::modules::workbuddy_client::chat_headers(account, device_token.as_deref())
 }
 
 /// 国际版不消耗积分的免费模型（agent2api / L0NE-6 WorkBuddy-Daily 的默认链），按顺序试到一个成功为止。
@@ -490,8 +434,8 @@ pub async fn run_intl_daily_activity(account: &WorkbuddyAccount, proxy: &str) ->
     Ok(Some(result))
 }
 
-fn credential_payload(account: &WorkbuddyAccount) -> Result<Value, String> {
-    Ok(json!({"headers": headers(account), "baseUrl": chat_base(account),
+async fn credential_payload(account: &WorkbuddyAccount) -> Result<Value, String> {
+    Ok(json!({"headers": headers_with_device_token(account).await, "baseUrl": chat_base(account),
               "generation": workbuddy_account::generation(account)?}))
 }
 
@@ -511,37 +455,70 @@ pub async fn fetch_models(id: &str, proxy: &str) -> Result<Vec<MultiModelDefinit
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("personal");
-    // 国际版没有 /v2/enterprises/…/models（实测 404），模型目录在 /v3/config，结构相同（agents[cli].models + models）。
-    let url = if crate::modules::workbuddy_oauth::is_intl_domain(account.domain.as_deref()) {
-        format!("{}/v3/config", chat_base(&account))
+    let base = chat_base(&account);
+    let intl = crate::modules::workbuddy_oauth::is_intl_domain(account.domain.as_deref());
+    // /v3/config is the primary official model catalog on both domestic (www.workbuddy.cn)
+    // and international (www.workbuddy.ai) domains; fall back to enterprise model endpoints.
+    let candidates: Vec<String> = if intl {
+        vec![
+            format!("{base}/v3/config"),
+            format!("{base}/v2/enterprises/{enterprise}/models"),
+        ]
     } else {
-        format!("{}/v2/enterprises/{enterprise}/models", chat_base(&account))
+        vec![
+            format!("{base}/v3/config"),
+            format!("{base}/console/enterprises/{enterprise}/models"),
+            format!("{base}/v2/enterprises/{enterprise}/models"),
+        ]
     };
-    let mut request = client.get(url);
-    for (name, value) in headers(&account) {
-        request = request.header(name, value);
+    let req_headers = headers_with_device_token(&account).await;
+    let mut last_error = String::new();
+    for url in candidates {
+        let mut request = client.get(&url);
+        for (name, value) in &req_headers {
+            if name.eq_ignore_ascii_case("Accept") {
+                request = request.header(name, "application/json, text/plain, */*");
+            } else {
+                request = request.header(name, value);
+            }
+        }
+        let response = match request.send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                last_error = format!("WorkBuddy 模型目录连接失败: {e}");
+                continue;
+            }
+        };
+        let status = response.status();
+        let body: Value = match response.json().await {
+            Ok(body) => body,
+            Err(_) => {
+                last_error = format!("WorkBuddy 模型目录返回非 JSON (HTTP {})", status.as_u16());
+                continue;
+            }
+        };
+        let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
+        if !status.is_success() || !matches!(code, 0 | 200) {
+            last_error = format!(
+                "WorkBuddy 模型目录失败 HTTP {} / code {code}: {}",
+                status.as_u16(),
+                body.get("message")
+                    .or_else(|| body.get("msg"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+            );
+            continue;
+        }
+        match parse_models(&body) {
+            Ok(models) => return Ok(models),
+            Err(err) => last_error = err,
+        }
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| format!("WorkBuddy 模型目录连接失败: {e}"))?;
-    let status = response.status();
-    let body: Value = response
-        .json()
-        .await
-        .map_err(|_| "WorkBuddy 模型目录返回非 JSON".to_string())?;
-    let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
-    if !status.is_success() || !matches!(code, 0 | 200) {
-        return Err(format!(
-            "WorkBuddy 模型目录失败 HTTP {} / code {code}: {}",
-            status.as_u16(),
-            body.get("message")
-                .or_else(|| body.get("msg"))
-                .and_then(Value::as_str)
-                .unwrap_or("unknown error")
-        ));
-    }
-    parse_models(&body)
+    Err(if last_error.is_empty() {
+        "WorkBuddy 没有返回可用模型，未添加虚构模型".into()
+    } else {
+        last_error
+    })
 }
 
 fn parse_models(body: &Value) -> Result<Vec<MultiModelDefinition>, String> {

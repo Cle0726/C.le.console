@@ -96,6 +96,16 @@ jobs:
       - name: Build signed Windows updater
         run: npm run tauri -- build --config src-tauri/tauri.updater.conf.json --bundles nsis
 
+      - name: Verify real upgrade from v1.1.64 with locked cle-cliproxy.exe
+        shell: pwsh
+        env:
+          CLE_RUNNER_ENV: ${{ runner.environment }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Get-ChildItem 'target/release/bundle/nsis' -File -Filter '*.exe' | Select-Object -First 1
+          if (-not $installer) { throw 'Built NSIS installer not found' }
+          ./scripts/test-windows-upgrade.ps1 -Installer $installer.FullName
+
       - name: Stage Windows artifacts
         shell: pwsh
         run: |

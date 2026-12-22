@@ -24,7 +24,7 @@ foreach ($filter in 'workbuddy', 'modules::credential_store::tests', 'modules::a
   if ($LASTEXITCODE -ne 0) { throw "Tests failed: $filter" }
 }
 Remove-Item Env:CLE_CONSOLE_DATA_DIR, Env:WORKBUDDY_STORAGE_SMOKE_DIR
-foreach ($filter in 'modules::subscription_proxy::tests', 'app_updates::tests', 'modules::aws_quick::tests', 'modules::multi_model_api::tests::aws_quick') {
+foreach ($filter in 'modules::subscription_proxy::tests', 'app_updates::tests', 'modules::aws_quick::tests', 'modules::multi_model_api::tests::aws_quick', 'modules::windows_job::imp::tests') {
   & $exe $filter --test-threads=1
   if ($LASTEXITCODE -ne 0) { throw "Tests failed: $filter" }
 }

@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - 'fix/workbuddy-*'
+      - 'fix/desktop-installer-*'
 
 permissions:
   contents: read
@@ -78,13 +79,13 @@ jobs:
           Write-Host 'Created compile-only placeholders. Release builds still build/restore real sidecars.'
 
       - name: Rust compile check
-        if: ${{ !startsWith(github.ref, 'refs/heads/fix/workbuddy-') }}
+        if: ${{ !startsWith(github.ref, 'refs/heads/fix/workbuddy-') && !startsWith(github.ref, 'refs/heads/fix/desktop-installer-') }}
         env:
           CLE_SKIP_CLIPROXY_BUILD: '1'
         run: cargo check --locked --manifest-path src-tauri/Cargo.toml
 
-      - name: Test Windows login, storage and restart on WorkBuddy fix branches
-        if: startsWith(github.ref, 'refs/heads/fix/workbuddy-')
+      - name: Test Windows login, storage and restart on fix branches
+        if: startsWith(github.ref, 'refs/heads/fix/workbuddy-') || startsWith(github.ref, 'refs/heads/fix/desktop-installer-')
         shell: pwsh
         env:
           CLE_SKIP_CLIPROXY_BUILD: '1'

@@ -12,7 +12,9 @@
 
 ## 常见情况
 
+- 国内版对话请求走官方桌面端域名 `https://www.workbuddy.cn`（`X-Domain: www.workbuddy.cn`、`X-Product: SaaS`），登录、刷新与对话链路统一携带 5.13.x 官方桌面端身份头、OTel trace 头以及 Windows Turing `X-Device-Token`（无本地 WorkBuddy 时按官方语义降级发送 `X-Device-Token-Error: TURING_UNAVAILABLE`）。
 - 查额度失败会保留上次结果。单次额度接口 401 不会使账号退出。
+- 控制台后台保活会跳过与本地 WorkBuddy 桌面端或 CodeBuddy CN 共用同一 `refresh_token` 的账号，且 CodeBuddy CN 与 WorkBuddy 双向同步不再复制 `refresh_token` 或覆盖独立控制台授权。
 - 对话收到明确的凭证失效响应时，代理最多重试一次。网关返回的 HTML、空白 401、请求参数错误和模型输入长度超限不会触发续期。旧请求返回时若凭证已经变更，则使用最新登录。刚续期的一分钟内再次被拒绝，会暂缓重试。
 - 续期失败时，明确的授权撤销会暂停后续请求。临时网络错误会短暂退避。新登录不受旧凭证的退避影响。
 - 账号切换、桌面登录同步与续期发生冲突时，优先保留更新的凭证。此时可稍后再试一次。

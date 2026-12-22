@@ -194,6 +194,7 @@ async fn start_multi(ports: &[u16]) -> bool {
     cmd.arg("multi").arg("--accounts").arg(accounts_dir()).arg("--exit-with-stdin");
     #[cfg(windows)] { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
     let Ok(mut child) = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { return false };
+    crate::modules::windows_job::assign_child_pid(child.id());
     let stdin = child.stdin.take();
     for _ in 0..50 {
         if child.try_wait().ok().flatten().is_some() { return false; }
@@ -235,6 +236,7 @@ pub async fn ensure_all() -> Result<Vec<AwsQuickAccount>, String> {
         let mut child = command("serve", &dir)?.arg("--port").arg(port.to_string())
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
             .map_err(|error| format!("AWS Quick 组件无法启动: {error}"))?;
+        crate::modules::windows_job::assign_child_pid(child.id());
         let stdin = child.stdin.take();
         let mut up = false;
         for _ in 0..50 {

@@ -1,10 +1,10 @@
-# Only run inside a disposable Windows runner. Exercise an actual released proxy.
+﻿# Only run inside a disposable Windows runner. Exercise an actual released proxy.
 param([Parameter(Mandatory)][string]$Installer, [switch]$Probe)
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:CLE_RUNNER_ENV -ne 'github-hosted') {
     throw 'Requires a fresh GitHub-hosted Windows VM'
 }
-$root = Join-Path $env:RUNNER_TEMP ("升级 验证 " + [guid]::NewGuid().ToString('N'))
+$root = Join-Path $env:RUNNER_TEMP ("睡不醒的懒羊羊 升级验证 " + [guid]::NewGuid().ToString('N'))
 $null = New-Item -Type Directory $root
 $dir = Join-Path $root 'C.le.控制台'
 $main = Join-Path $dir 'C.le.控制台.exe'

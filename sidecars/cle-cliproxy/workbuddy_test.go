@@ -386,7 +386,60 @@ func TestWorkbuddyIntlGetsConversationHeadersCnUnchanged(t *testing.T) {
 	cn.Set("X-Request-ID", "rid-2")
 	setWorkbuddyRegionHeaders(cn, "copilot.tencent.com")
 	if len(cn) != 1 {
-		t.Fatalf("cn headers changed: %v", cn)
+		t.Fatalf("legacy cn headers changed: %v", cn)
+	}
+	officialCN := http.Header{}
+	setWorkbuddyRegionHeaders(officialCN, "www.workbuddy.cn")
+	for _, name := range []string{"X-Conversation-ID", "X-Conversation-Request-ID", "X-Root-Request-ID", "X-Conversation-Message-ID", "X-Request-ID", "traceparent", "b3", "X-B3-TraceId", "X-B3-SpanId", "X-B3-Sampled", "X-Trace-ID"} {
+		if officialCN.Get(name) == "" {
+			t.Fatalf("missing official cn header %s", name)
+		}
+	}
+	if officialCN.Get("Accept") != "text/event-stream" || officialCN.Get("Accept-Encoding") != "identity" {
+		t.Fatalf("unexpected accept headers: %v", officialCN)
+	}
+}
+
+func TestWorkbuddyOfficialDomesticHostNormalizesBodyAndAllowsHost(t *testing.T) {
+	bridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(workbuddyCredential{
+			Generation: "gen-cn",
+			BaseURL:    "https://www.workbuddy.cn",
+			Headers:    map[string]string{"Authorization": "Bearer cn-token", "X-Domain": "www.workbuddy.cn", "X-Product": "SaaS"},
+		})
+	}))
+	defer bridge.Close()
+	var capturedBody map[string]any
+	var capturedHost string
+	var capturedTrace string
+	transport := &workbuddyRoundTripper{base: workbuddyTestTransport(func(r *http.Request) (*http.Response, error) {
+		capturedHost = r.URL.Host
+		capturedTrace = r.Header.Get("traceparent")
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(workbuddyTestStream))}, nil
+	})}
+	req, _ := http.NewRequest("POST", "https://www.workbuddy.cn/v2/chat/completions", strings.NewReader(`{"model":"workbuddy/hy4std","max_tokens":0,"thinking":{"type":"enabled"},"reasoning_effort":"max","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set(workbuddyCredentialHeader, bridge.URL+"/credentials/account")
+	req.Header.Set("Authorization", "Bearer internal-key")
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 || capturedHost != "www.workbuddy.cn" || capturedTrace == "" {
+		t.Fatalf("status=%d host=%q trace=%q", resp.StatusCode, capturedHost, capturedTrace)
+	}
+	if _, hasMax := capturedBody["max_tokens"]; hasMax {
+		t.Fatalf("max_tokens=0 should be stripped: %v", capturedBody)
+	}
+	if _, hasThinking := capturedBody["thinking"]; hasThinking {
+		t.Fatalf("thinking should be normalized away: %v", capturedBody)
+	}
+	if capturedBody["temperature"] != 0.9 || capturedBody["reasoning_effort"] != "high" || capturedBody["verbosity"] != "high" || capturedBody["cache_retention"] != "long" || capturedBody["reasoning_summary"] != "auto" {
+		t.Fatalf("domestic body fields missing: %v", capturedBody)
+	}
+	if _, hasExtra := capturedBody["extra_vars"].(map[string]any); !hasExtra {
+		t.Fatalf("extra_vars missing: %v", capturedBody)
 	}
 }
 

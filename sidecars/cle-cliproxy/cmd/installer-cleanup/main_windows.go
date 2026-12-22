@@ -12,50 +12,87 @@ import (
 )
 
 var bundled = map[string]bool{
-	"cle-cliproxy.exe": true, "cockpit-cliproxy.exe": true,
-	"jimeng-api.exe": true, "cle-aws-quick.exe": true, "mihomo.exe": true,
+	"cle-cliproxy.exe":     true,
+	"cockpit-cliproxy.exe": true,
+	"jimeng-api.exe":       true,
+	"cle-aws-quick.exe":    true,
+	"mihomo.exe":           true,
 }
 
-// Use the same handle for validation and termination, even if the PID gets reused.
-func stopChild(pid, session uint32, user *windows.SID, expected string) {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+// Use one handle for validation and termination so PID reuse cannot hit another process.
+// Match target binaries via os.SameFile (NTFS volume + file index) so Chinese usernames,
+// 8.3 short paths, junctions, and casing differences never cause false negatives.
+func stopChild(pid, session uint32, user *windows.SID, expected string) bool {
+	dst, err := os.Stat(expected)
 	if err != nil {
-		return
+		return false
+	}
+	h, err := windows.OpenProcess(
+		windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE,
+		false,
+		pid,
+	)
+	if err != nil {
+		return false
 	}
 	defer windows.CloseHandle(h)
 	var other uint32
 	if windows.ProcessIdToSessionId(pid, &other) != nil || other != session {
-		return
+		return false
 	}
 	var token windows.Token
 	if windows.OpenProcessToken(h, windows.TOKEN_QUERY, &token) != nil {
-		return
+		return false
 	}
 	defer token.Close()
 	owner, err := token.GetTokenUser()
 	if err != nil || !owner.User.Sid.Equals(user) {
-		return
+		return false
 	}
 	buf := make([]uint16, 32768)
 	n := uint32(len(buf))
 	if windows.QueryFullProcessImageName(h, 0, &buf[0], &n) != nil {
-		return
+		return false
 	}
 	image := windows.UTF16ToString(buf[:n])
-	if !strings.EqualFold(filepath.Clean(image), expected) {
-		return
-	}
 	src, err := os.Stat(image)
-	if err != nil {
-		return
-	}
-	dst, err := os.Stat(expected)
 	if err != nil || !os.SameFile(src, dst) {
-		return
+		return false
 	}
 	if windows.TerminateProcess(h, 0) == nil {
-		windows.WaitForSingleObject(h, 3000)
+		_, _ = windows.WaitForSingleObject(h, 5000)
+		return true
 	}
+	return false
+}
+
+func sweepBundled(root string, session uint32, user *windows.SID) int {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		os.Exit(5)
+	}
+	defer windows.CloseHandle(snap)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	stopped := 0
+	for err = windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
+		name := strings.ToLower(windows.UTF16ToString(entry.ExeFile[:]))
+		if bundled[name] {
+			if stopChild(entry.ProcessID, session, user, filepath.Join(root, name)) {
+				stopped++
+			}
+		}
+	}
+	return stopped
+}
+
+func hasExistingInstallMarker(root string) bool {
+	for _, marker := range []string{"C.le.控制台.exe", "uninstall.exe"} {
+		if _, err := os.Stat(filepath.Join(root, marker)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func main() {
@@ -67,7 +104,7 @@ func main() {
 	if filepath.Dir(root) == root {
 		return
 	}
-	if _, err := os.Stat(filepath.Join(root, "C.le.控制台.exe")); err != nil {
+	if !hasExistingInstallMarker(root) {
 		return
 	}
 	var session uint32
@@ -80,17 +117,8 @@ func main() {
 	}
 	// Allow children monitoring their parent to finish normally first.
 	time.Sleep(1200 * time.Millisecond)
-	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		os.Exit(5)
-	}
-	defer windows.CloseHandle(snap)
-	var entry windows.ProcessEntry32
-	entry.Size = uint32(unsafe.Sizeof(entry))
-	for err = windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
-		name := strings.ToLower(windows.UTF16ToString(entry.ExeFile[:]))
-		if bundled[name] {
-			stopChild(entry.ProcessID, session, user.User.Sid, filepath.Join(root, name))
-		}
-	}
+	sweepBundled(root, session, user.User.Sid)
+	// Second pass catches any sidecar briefly respawned while the parent exited.
+	time.Sleep(300 * time.Millisecond)
+	sweepBundled(root, session, user.User.Sid)
 }

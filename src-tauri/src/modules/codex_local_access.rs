@@ -10673,7 +10673,12 @@ async fn ensure_gateway_matches_runtime_locked() -> Result<(), String> {
     }
 
     let mut child = match command.spawn() {
-        Ok(child) => child,
+        Ok(child) => {
+            if let Some(pid) = child.id() {
+                crate::modules::windows_job::assign_child_pid(pid);
+            }
+            child
+        }
         Err(error) => {
             let message = format!("启动 API 服务 sidecar 失败: {}", error);
             let mut runtime = gateway_runtime().lock().await;
@@ -12744,6 +12749,9 @@ async fn spawn_provider_gateway_sidecar(
     let mut child = command
         .spawn()
         .map_err(|e| format!("启动 Codex provider gateway sidecar 失败: {}", e))?;
+    if let Some(pid) = child.id() {
+        crate::modules::windows_job::assign_child_pid(pid);
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();

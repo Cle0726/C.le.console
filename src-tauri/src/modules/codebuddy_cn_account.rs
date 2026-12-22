@@ -1506,7 +1506,7 @@ pub fn run_quota_alert_if_needed() -> Result<(), String> {
 
 /// 将 CodeBuddy CN 账号同步到 WorkBuddy
 pub fn sync_accounts_to_workbuddy() -> Result<usize, String> {
-    use crate::models::workbuddy::WorkbuddyOAuthCompletePayload;
+    use crate::models::workbuddy::{CredentialOwner, WorkbuddyOAuthCompletePayload};
     use crate::modules::workbuddy_account;
 
     let codebuddy_accounts = list_accounts();
@@ -1514,9 +1514,26 @@ pub fn sync_accounts_to_workbuddy() -> Result<usize, String> {
         return Ok(0);
     }
 
+    let existing_workbuddy = workbuddy_account::list_accounts_checked()?;
     let mut synced_count = 0;
     for cn_account in codebuddy_accounts {
-        // 将 CodeBuddy CN 账号转换为 WorkBuddy payload
+        let cn_uid = normalize_identity(cn_account.uid.as_deref());
+        let cn_email = normalize_email_identity(Some(cn_account.email.as_str()));
+        // Never overwrite an independent Console-owned WorkBuddy session or copy
+        // CodeBuddy CN's refresh_token across products (rotating one revokes both).
+        if existing_workbuddy.iter().any(|wb| {
+            wb.credential_owner == CredentialOwner::Console
+                && !crate::modules::workbuddy_oauth::is_intl_domain(wb.domain.as_deref())
+                && account_matches_payload_identity(
+                    normalize_identity(wb.uid.as_deref()).as_ref(),
+                    normalize_email_identity(Some(wb.email.as_str())).as_ref(),
+                    cn_uid.as_ref(),
+                    cn_email.as_ref(),
+                )
+        }) {
+            continue;
+        }
+        // 将 CodeBuddy CN 账号转换为 WorkBuddy payload（不复制 refresh_token，避免跨产品刷新冲突）
         let payload = WorkbuddyOAuthCompletePayload {
             email: cn_account.email.clone(),
             uid: cn_account.uid.clone(),
@@ -1524,7 +1541,7 @@ pub fn sync_accounts_to_workbuddy() -> Result<usize, String> {
             enterprise_id: cn_account.enterprise_id.clone(),
             enterprise_name: cn_account.enterprise_name.clone(),
             access_token: cn_account.access_token.clone(),
-            refresh_token: cn_account.refresh_token.clone(),
+            refresh_token: None,
             token_type: cn_account.token_type.clone(),
             expires_at: cn_account.expires_at,
             domain: cn_account.domain.clone(),
@@ -1534,7 +1551,7 @@ pub fn sync_accounts_to_workbuddy() -> Result<usize, String> {
             dosage_notify_en: cn_account.dosage_notify_en.clone(),
             payment_type: cn_account.payment_type.clone(),
             quota_raw: cn_account.quota_raw.clone(),
-            auth_raw: cn_account.auth_raw.clone(),
+            auth_raw: None,
             profile_raw: cn_account.profile_raw.clone(),
             usage_raw: cn_account.usage_raw.clone(),
             status: cn_account.status.clone(),

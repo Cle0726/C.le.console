@@ -95,9 +95,44 @@ pub(crate) fn confirm_console_login(
     Ok(current)
 }
 
+fn shares_refresh_family_with_external_client(account: &WorkbuddyAccount) -> bool {
+    let Some(refresh) = account
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    if let Ok(Some(local)) = import_payload_from_local() {
+        if local
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|rt| rt == refresh)
+        {
+            return true;
+        }
+    }
+    if !workbuddy_oauth::is_intl_domain(account.domain.as_deref()) {
+        if let Ok(cn_accounts) = crate::modules::codebuddy_cn_account::list_accounts_checked() {
+            if cn_accounts.iter().any(|cn| {
+                cn.refresh_token
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|rt| rt == refresh)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn renewal_due(account: &WorkbuddyAccount, now: i64) -> bool {
     can_rotate(account)
         && !paused(account)
+        && !shares_refresh_family_with_external_client(account)
         && expiry(account).is_some_and(|at| at <= now + 120)
         && account.token_refreshed_at.is_none_or(|at| at <= now - 120)
 }

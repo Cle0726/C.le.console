@@ -812,6 +812,7 @@ fn start_mihomo(node: &StoredNode) -> Result<(), String> {
     }
     let mut child = command.spawn()
         .map_err(|error| format!("启动 mihomo 失败: {error}"))?;
+    crate::modules::windows_job::assign_child_pid(child.id());
     let deadline = std::time::Instant::now() + Duration::from_secs(6);
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {

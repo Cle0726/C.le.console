@@ -651,12 +651,32 @@ async fn refresh_due_codebuddy_cn_accounts() -> bool {
     };
 
     let current_id = codebuddy_cn_account::resolve_current_account_id(&accounts);
+    let wb_console_refresh_tokens: std::collections::HashSet<String> =
+        workbuddy_account::list_accounts_checked()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|wb| {
+                wb.credential_owner == crate::models::workbuddy::CredentialOwner::Console
+                    && !workbuddy_account::paused(wb)
+            })
+            .filter_map(|wb| wb.refresh_token)
+            .map(|rt| rt.trim().to_string())
+            .filter(|rt| !rt.is_empty())
+            .collect();
     let mut refreshed_any = false;
     let mut attempted_refreshes = 0usize;
 
     for account in accounts {
         if reached_platform_refresh_limit(attempted_refreshes) {
             break;
+        }
+        if account
+            .refresh_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|rt| wb_console_refresh_tokens.contains(rt))
+        {
+            continue;
         }
         if !expires_at_seconds_due(account.expires_at) {
             continue;
